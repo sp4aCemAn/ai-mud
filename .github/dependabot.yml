@@ -6,13 +6,31 @@ updates:
     directory: /
     schedule:
       interval: weekly
-  # module bumps — conservative, weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # module bumps — conservative, weekly; group minor/patch updates
   - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
-  # the compose images: postgres bumps land as PRs to eyeball
+    open-pull-requests-limit: 5
+    groups:
+      go-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # Dockerfiles only (not compose): the gamemaster Dockerfile lives here.
+  # The compose images' digest pins (postgres:17-alpine / golang / alpine)
+  # are kept in sync manually with WP-03/WP-24, not by this ecosystem.
   - package-ecosystem: docker
-    directory: build/gamemaster
+    directory: /build/gamemaster
     schedule:
       interval: monthly
+    open-pull-requests-limit: 5

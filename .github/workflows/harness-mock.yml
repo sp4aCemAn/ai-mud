@@ -4,15 +4,23 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-mock-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   harness-tools:
     name: AI tool-call contract (mock LLM)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_USER: aimud
           POSTGRES_PASSWORD: aimud
@@ -25,7 +33,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       docdb:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_USER: aimud
           POSTGRES_PASSWORD: aimud
@@ -39,10 +47,24 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: stable
+          go-version-file: go.mod
+          check-latest: false
+
+      - name: configure CI admin token
+        env:
+          AIMUD_ADMIN_TOKEN: ${{ secrets.AIMUD_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AIMUD_ADMIN_TOKEN:-}" ]; then
+            AIMUD_ADMIN_TOKEN="$(openssl rand -hex 32)"
+            echo "::add-mask::$AIMUD_ADMIN_TOKEN"
+          fi
+          printf 'AIMUD_ADMIN_TOKEN=%s\n' "$AIMUD_ADMIN_TOKEN" >> "$GITHUB_ENV"
 
       # Boot the real server against the real databases, pointed at a MOCK
       # LLM endpoint. The harness loop connects, reads the stub model list,
@@ -54,20 +76,26 @@ jobs:
           POSTGRES_DSN: postgres://aimud:aimud@localhost:5432/aimud?sslmode=disable
           DOCUMENT_DSN: postgres://aimud:aimud@localhost:5433/aimud_docs?sslmode=disable
           HARNESS_BASE_URL: http://127.0.0.1:1234/v1
+          HARNESS_MODEL: google/gemma-4-e4b
           W_SEED: "20260909"
         run: |
-          # mock LLM: serves /v1/models + a fixed tool-call chat completion
+          set -euo pipefail
+          # mock LLM: serves /v1/models + a fixed chat completion
           go run ./tests/harness_mock > mock.log 2>&1 &
           echo "mock pid $(jobs -p)"
           # the real server in the background
           go run ./cmd/app/server > server.log 2>&1 &
-          server_pid=$!
           # wait for healthz so the contract suite never races the boot
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:8081/healthz > /dev/null; then break; fi
             sleep 1
           done
-          curl -sf http://127.0.0.1:8081/healthz > /dev/null
+          if ! curl -sf http://127.0.0.1:8081/healthz > /dev/null; then
+            echo "::error::server healthz never went green"
+            tail -n 80 server.log || true
+            tail -n 80 mock.log || true
+            exit 1
+          fi
 
       - name: run the tool-contract smoke
         env:
@@ -80,6 +108,7 @@ jobs:
         run: |
           pkill -f "cmd/app/server" || true
           pkill -f "harness_mock" || true
+          pkill -f "/exe/server" || true
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()

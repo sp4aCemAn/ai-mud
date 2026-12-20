@@ -4,123 +4,138 @@ on:
     - cron: "0 4 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   race:
     name: race detector (full tree)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: aimud
-          POSTGRES_PASSWORD: aimud
-          POSTGRES_DB: aimud
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U aimud"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      docdb:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: aimud
-          POSTGRES_PASSWORD: aimud
-          POSTGRES_DB: aimud_docs
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd "pg_isready -U aimud"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: stable
-      - name: race across the whole tree, storage included
-        env:
-          STORAGE_INTEGRATION: "1"
-          POSTGRES_DSN: postgres://aimud:aimud@localhost:5432/aimud?sslmode=disable
-          DOCUMENT_DSN: postgres://aimud:aimud@localhost:5433/aimud_docs?sslmode=disable
-        run: go test -race ./... -count=1
+    uses: ./.github/workflows/_storage-tests.yml
+    with:
+      test-command: go test -race ./... -count=1
 
   govulncheck:
     name: govulncheck (the service faces :2525)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         with:
-          go-version-input: stable
-          check-latest: true
+          # the composite action passes this explicit version to setup-go;
+          # keep it in sync with go.mod (go 1.25.0).
+          go-version-input: "1.25.0"
+          check-latest: false
+          repo-checkout: false
 
   fresh-world-replay:
     name: persisted-world round-trip (fresh DB)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: aimud
-          POSTGRES_PASSWORD: aimud
-          POSTGRES_DB: aimud
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U aimud"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      docdb:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: aimud
-          POSTGRES_PASSWORD: aimud
-          POSTGRES_DB: aimud_docs
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd "pg_isready -U aimud"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: create ephemeral compose env
+        env:
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          AIMUD_ADMIN_TOKEN: ${{ secrets.AIMUD_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          POSTGRES_USER="${POSTGRES_USER:-aimud}"
+          if [ -z "${POSTGRES_PASSWORD:-}" ]; then
+            POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+            echo "::add-mask::$POSTGRES_PASSWORD"
+          fi
+          if [ -z "${AIMUD_ADMIN_TOKEN:-}" ]; then
+            AIMUD_ADMIN_TOKEN="$(openssl rand -hex 32)"
+            echo "::add-mask::$AIMUD_ADMIN_TOKEN"
+          fi
+          umask 077
+          {
+            printf 'POSTGRES_USER=%s\n' "$POSTGRES_USER"
+            printf 'POSTGRES_PASSWORD=%s\n' "$POSTGRES_PASSWORD"
+            printf 'AIMUD_ADMIN_TOKEN=%s\n' "$AIMUD_ADMIN_TOKEN"
+          } > .env
+          printf 'POSTGRES_USER=%s\n' "$POSTGRES_USER" >> "$GITHUB_ENV"
+          printf 'AIMUD_ADMIN_TOKEN=%s\n' "$AIMUD_ADMIN_TOKEN" >> "$GITHUB_ENV"
 
       - name: build and boot the stack
-        run: docker compose -f build/compose.yaml up -d --build
+        run: docker compose --env-file .env -f build/compose.yaml up -d --build
+
+      - name: wait for healthz
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8081/healthz >/dev/null; then break; fi
+            sleep 1
+          done
+          if ! curl -sf http://127.0.0.1:8081/healthz >/dev/null; then
+            echo "::error::healthz never went green"
+            docker compose --env-file .env -f build/compose.yaml logs gamemaster || true
+            exit 1
+          fi
 
       # the persistence round-trip: author world+objects via SQL, restart
       # the server, and assert the content replay shows up over /api/world
       - name: author a persisted world
         run: |
-          docker compose -f build/compose.yaml exec -T postgres psql -U aimud -d aimud \
+          docker compose --env-file .env -f build/compose.yaml exec -T postgres \
+            psql -U "$POSTGRES_USER" -d aimud \
             -c "INSERT INTO worlds (name, seed, ww, wh, spawn_x, spawn_y, is_active)
                 VALUES ('nightly', 20260911, 98, 25, 49, 12, true);"
-          docker compose -f build/compose.yaml exec -T postgres psql -U aimud -d aimud \
+          docker compose --env-file .env -f build/compose.yaml exec -T postgres \
+            psql -U "$POSTGRES_USER" -d aimud \
             -c "INSERT INTO world_objects (world_id, kind, name, home_x, home_y, data)
                 SELECT id, 'enemy_group', 'nightly raiders', 20, 8, '{\"count\":2,\"level\":1}'
                 FROM worlds WHERE name = 'nightly';"
 
       - name: restart the gamemaster onto the persisted world
-        run: docker compose -f build/compose.yaml restart gamemaster
+        run: docker compose --env-file .env -f build/compose.yaml restart gamemaster
 
       - name: assert the replay (dims + authored group)
         run: |
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8081/healthz > /dev/null; then break; fi
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8081/healthz >/dev/null; then break; fi
             sleep 1
           done
-          body=$(curl -s http://127.0.0.1:8081/api/world)
+          if ! curl -sf http://127.0.0.1:8081/healthz >/dev/null; then
+            echo "::error::healthz never went green after restart"
+            docker compose --env-file .env -f build/compose.yaml logs gamemaster || true
+            exit 1
+          fi
+          body="$(curl -fsS -H "Authorization: Bearer ${AIMUD_ADMIN_TOKEN}" http://127.0.0.1:8081/api/world)"
           echo "$body"
-          echo "$body" | grep -q '"w": 98' || { echo "::error::world dims did not come from the record"; exit 1; }
-          echo "$body" | grep -q 'nightly raiders' || { echo "::error::authored content did not replay"; exit 1; }
+          echo "$body" | jq -e '.w == 98' >/dev/null || { echo "::error::world dims did not come from the record"; exit 1; }
+          echo "$body" | jq -e '.enemyNames | index("nightly raiders") != null' >/dev/null || { echo "::error::authored content did not replay"; exit 1; }
+
+      - name: capture gamemaster logs
+        if: failure()
+        run: |
+          if [ -f .env ]; then
+            docker compose --env-file .env -f build/compose.yaml logs gamemaster | tee gamemaster.log || true
+          else
+            : > gamemaster.log
+          fi
+
+      - name: remove ephemeral compose env
+        if: always()
+        run: rm -f .env
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: nightly-fresh-world-logs
+          path: gamemaster.log
+          retention-days: 3
