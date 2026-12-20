@@ -3,11 +3,165 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
+
+// --- unit tests (no database required) --------------------------------------
+
+func TestValidateWorld(t *testing.T) {
+	if err := validateWorld(nil); err == nil {
+		t.Fatal("nil world must be rejected")
+	}
+	valid := &World{Name: "valid", Seed: 1, WW: minWorldW, WH: minWorldH, SpawnX: 0, SpawnY: 0}
+	if err := validateWorld(valid); err != nil {
+		t.Fatalf("minimum valid world rejected: %v", err)
+	}
+	valid = &World{Name: "valid", Seed: 1, WW: maxWorldW, WH: maxWorldH,
+		SpawnX: maxWorldW - 1, SpawnY: maxWorldH - 1}
+	if err := validateWorld(valid); err != nil {
+		t.Fatalf("maximum valid world rejected: %v", err)
+	}
+	bad := []*World{
+		{Name: "", Seed: 1, WW: 40, WH: 12},
+		{Name: "   ", Seed: 1, WW: 40, WH: 12},
+		{Name: "w", Seed: 1, WW: minWorldW - 1, WH: 12},
+		{Name: "w", Seed: 1, WW: maxWorldW + 1, WH: 12},
+		{Name: "w", Seed: 1, WW: 40, WH: minWorldH - 1},
+		{Name: "w", Seed: 1, WW: 40, WH: maxWorldH + 1},
+		{Name: "w", Seed: 1, WW: 40, WH: 12, SpawnX: -1, SpawnY: 0},
+		{Name: "w", Seed: 1, WW: 40, WH: 12, SpawnX: 40, SpawnY: 0},
+		{Name: "w", Seed: 1, WW: 40, WH: 12, SpawnX: 0, SpawnY: -1},
+		{Name: "w", Seed: 1, WW: 40, WH: 12, SpawnX: 0, SpawnY: 12},
+	}
+	for i, w := range bad {
+		if err := validateWorld(w); err == nil {
+			t.Fatalf("bad world case %d accepted: %+v", i, w)
+		}
+	}
+}
+
+func TestValidateObjectInput(t *testing.T) {
+	if _, _, err := validateObjectInput(nil); err == nil {
+		t.Fatal("nil object must be rejected")
+	}
+	base := func() *WorldObject {
+		return &WorldObject{WorldID: 7, Kind: ObjectVillage, Name: "hold", Radius: 4}
+	}
+	// defaults for absent JSON and caller slices left untouched
+	o := base()
+	o.Tiles = nil
+	o.Payload = nil
+	tiles, payload, err := validateObjectInput(o)
+	if err != nil || string(tiles) != "[]" || string(payload) != "{}" {
+		t.Fatalf("defaults: tiles=%s payload=%s err=%v", tiles, payload, err)
+	}
+	if o.Tiles != nil || o.Payload != nil {
+		t.Fatalf("validateObjectInput mutated caller slices: %+v", o)
+	}
+	// null defaults
+	nullObj := base()
+	nullObj.Tiles = json.RawMessage(`null`)
+	nullObj.Payload = json.RawMessage(`null`)
+	tiles, payload, err = validateObjectInput(nullObj)
+	if err != nil || string(tiles) != "[]" || string(payload) != "{}" {
+		t.Fatalf("null defaults: tiles=%s payload=%s err=%v", tiles, payload, err)
+	}
+	// valid shapes
+	good := base()
+	good.Tiles = json.RawMessage(` [{"x":1,"y":2,"g":"T"}] `)
+	good.Payload = json.RawMessage(`{"wares":["rope"]}`)
+	if _, _, err := validateObjectInput(good); err != nil {
+		t.Fatalf("valid object rejected: %v", err)
+	}
+	// invalid cases
+	cases := map[string]func(*WorldObject){
+		"unknown kind":    func(o *WorldObject) { o.Kind = "hut" },
+		"missing world":   func(o *WorldObject) { o.WorldID = 0 },
+		"negative radius": func(o *WorldObject) { o.Radius = -1 },
+		"oversize radius": func(o *WorldObject) { o.Radius = maxObjectRadius + 1 },
+		"invalid tiles":   func(o *WorldObject) { o.Tiles = json.RawMessage(`[{"x":`) },
+		"invalid data":    func(o *WorldObject) { o.Payload = json.RawMessage(`{"x":`) },
+		"tiles not array": func(o *WorldObject) { o.Tiles = json.RawMessage(`{"x":1}`) },
+		"data not object": func(o *WorldObject) { o.Payload = json.RawMessage(`[1,2]`) },
+		"oversize payload": func(o *WorldObject) {
+			o.Payload = json.RawMessage(`{"x":"` + strings.Repeat("a", maxObjectJSONBytes) + `"}`)
+		},
+	}
+	for name, mutate := range cases {
+		obj := base()
+		mutate(obj)
+		if _, _, err := validateObjectInput(obj); err == nil {
+			t.Fatalf("%s: invalid object accepted", name)
+		}
+	}
+}
+
+func TestNormalizeJSONFieldLimit(t *testing.T) {
+	big := json.RawMessage("[" + strings.Repeat(" ", maxObjectJSONBytes) + "]")
+	if _, err := normalizeJSONField(big, "[]", '[', "tiles"); err == nil {
+		t.Fatal("oversized JSON field accepted")
+	}
+}
+
+func TestNarrLockKeyDeterministic(t *testing.T) {
+	a := narrLockKey(1, "narr:town:1:Vex")
+	b := narrLockKey(1, "narr:town:1:Vex")
+	c := narrLockKey(2, "narr:town:1:Vex")
+	d := narrLockKey(1, "narr:town:2:Vex")
+	if a != b {
+		t.Fatal("narrLockKey must be deterministic")
+	}
+	if a == c || a == d {
+		t.Fatal("narrLockKey must depend on world and key")
+	}
+}
+
+type fakePGError struct{ code string }
+
+func (e fakePGError) Error() string    { return "pg error " + e.code }
+func (e fakePGError) SQLState() string { return e.code }
+
+func TestSQLErrorMapping(t *testing.T) {
+	if !isUniqueViolation(fakePGError{"23505"}) {
+		t.Fatal("23505 should map to unique violation")
+	}
+	if isUniqueViolation(fakePGError{"23503"}) {
+		t.Fatal("23503 must not map to unique violation")
+	}
+	if !isForeignKeyViolation(fakePGError{"23503"}) {
+		t.Fatal("23503 should map to foreign key violation")
+	}
+	if isForeignKeyViolation(fakePGError{"23505"}) {
+		t.Fatal("23505 must not map to foreign key violation")
+	}
+	if isUniqueViolation(nil) || isForeignKeyViolation(nil) {
+		t.Fatal("nil must not be a constraint violation")
+	}
+}
+
+func TestZeroRelationalWorldGuards(t *testing.T) {
+	ctx := context.Background()
+	r := &Relational{}
+	if err := r.CreateWorld(ctx, nil); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("zero Relational CreateWorld: %v", err)
+	}
+	if err := r.UpsertObject(ctx, &WorldObject{Kind: ObjectVillage, WorldID: 1}); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("zero Relational UpsertObject: %v", err)
+	}
+	if err := r.PutObjectState(ctx, &ObjectState{ObjectID: 1}); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("zero Relational PutObjectState: %v", err)
+	}
+	if err := r.SaveSnapshot(ctx, &WorldSnapshot{WorldID: 1}); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("zero Relational SaveSnapshot: %v", err)
+	}
+	if err := r.ActivateWorld(ctx, 1); !errors.Is(err, ErrNotAvailable) {
+		t.Fatalf("zero Relational ActivateWorld: %v", err)
+	}
+}
 
 // TestIntegrationWorlds covers part 1 of the world-persistence plan:
 // world CRUD, content CRUD (world_objects + object_state), snapshots,
@@ -334,4 +488,299 @@ func TestIntegrationNarrCommits(t *testing.T) {
 	}
 	// 4: deleting the world cascades the lore chain away (t.Cleanup did it
 	// — alive here: the rows survived until cleanup ran)
+}
+
+// TestIntegrationNarrCommitsConcurrent pins the atomic tip commit: N
+// parallel writers produce contiguous unique revisions with no gaps and
+// no overwrites.
+//
+//	STORAGE_INTEGRATION=1 go test ./internal/storage -run TestIntegrationNarrCommitsConcurrent -count=1
+func TestIntegrationNarrCommitsConcurrent(t *testing.T) {
+	integrationEnabled(t)
+	cfg := testCfg()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	rel, err := connectPostgres(ctx, cfg.PostgresDSN, cfg)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	w := &World{Name: fmt.Sprintf("wp09narr-%d", time.Now().UnixNano()),
+		Seed: 1, WW: 40, WH: 12, SpawnX: 0, SpawnY: 0}
+	if err := rel.CreateWorld(ctx, w); err != nil {
+		rel.Close()
+		t.Fatalf("create world: %v", err)
+	}
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer ccancel()
+		_ = rel.DeleteWorld(cctx, w.ID)
+		rel.Close()
+	})
+
+	n := NewNarrCommits(rel, w.ID)
+	key := "narr:town:wp09:concurrent"
+	const writers = 12
+	errs := concurrentCall(t, writers, func(i int) error {
+		return n.PutNarrDoc(ctx, key, map[string]int{"n": i})
+	})
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent commit %d: %v", i, err)
+		}
+	}
+
+	rows, err := rel.pool.Query(ctx,
+		`SELECT rev, COALESCE(base_rev, -1), payload->>'n' FROM narr_revisions
+		 WHERE world_id = $1 AND key = $2 ORDER BY rev`, w.ID, key)
+	if err != nil {
+		t.Fatalf("chain scan: %v", err)
+	}
+	defer rows.Close()
+	seen := 0
+	payloads := map[string]bool{}
+	for rows.Next() {
+		var rev, base int
+		var payload string
+		if err := rows.Scan(&rev, &base, &payload); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		seen++
+		if rev != seen {
+			t.Fatalf("revision not contiguous: got rev %d at position %d", rev, seen)
+		}
+		if base != rev-1 {
+			t.Fatalf("base_rev mismatch: rev %d base %d", rev, base)
+		}
+		if payloads[payload] {
+			t.Fatalf("duplicate payload at rev %d: %s", rev, payload)
+		}
+		payloads[payload] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("chain rows: %v", err)
+	}
+	if seen != writers {
+		t.Fatalf("expected %d revisions, got %d", writers, seen)
+	}
+	var tip struct {
+		N int `json:"n"`
+	}
+	if err := n.NarrDocByKey(ctx, key, &tip); err != nil {
+		t.Fatalf("tip read: %v", err)
+	}
+	if !payloads[fmt.Sprintf("%d", tip.N)] {
+		t.Fatalf("tip payload %d not among committed payloads", tip.N)
+	}
+}
+
+// TestIntegrationWorldValidationOrderingConcurrency covers WP-09 world
+// validation, deterministic ListObjects ordering, world-scoped updates,
+// missing-object state semantics, and concurrent ActivateWorld.
+//
+//	STORAGE_INTEGRATION=1 go test ./internal/storage -run TestIntegrationWorldValidationOrderingConcurrency -count=1
+func TestIntegrationWorldValidationOrderingConcurrency(t *testing.T) {
+	integrationEnabled(t)
+	cfg := testCfg()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	rel, err := connectPostgres(ctx, cfg.PostgresDSN, cfg)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	priorActive, _ := rel.ActiveWorld(ctx)
+	var created []int64
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer ccancel()
+		for _, id := range created {
+			_ = rel.DeleteWorld(cctx, id)
+		}
+		if priorActive.ID != 0 {
+			_ = rel.ActivateWorld(cctx, priorActive.ID)
+		}
+		rel.Close()
+	})
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	// --- CreateWorld validation rejects invalid dims/spawn/nil ---
+	badWorlds := []*World{
+		nil,
+		{Name: "", Seed: 1, WW: 40, WH: 12},
+		{Name: "wp09bad-w-" + suffix, Seed: 1, WW: 10, WH: 12},
+		{Name: "wp09bad-w2-" + suffix, Seed: 1, WW: 121, WH: 12},
+		{Name: "wp09bad-h-" + suffix, Seed: 1, WW: 40, WH: 4},
+		{Name: "wp09bad-h2-" + suffix, Seed: 1, WW: 40, WH: 61},
+		{Name: "wp09bad-sx-" + suffix, Seed: 1, WW: 40, WH: 12, SpawnX: 40, SpawnY: 0},
+		{Name: "wp09bad-sy-" + suffix, Seed: 1, WW: 40, WH: 12, SpawnX: 0, SpawnY: 12},
+	}
+	for i, w := range badWorlds {
+		if err := rel.CreateWorld(ctx, w); err == nil {
+			t.Fatalf("invalid world case %d accepted: %+v", i, w)
+		}
+	}
+
+	// --- concurrent create of the same name: one winner ---
+	raceName := "wp09-race-world-" + suffix
+	ws := make([]*World, 5)
+	errs := concurrentCall(t, len(ws), func(i int) error {
+		ws[i] = &World{Name: raceName, Seed: int64(i + 1), WW: 40, WH: 12, SpawnX: 0, SpawnY: 0}
+		return rel.CreateWorld(ctx, ws[i])
+	})
+	wins := 0
+	var raceWorld *World
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			wins++
+			raceWorld = ws[i]
+		case errors.Is(err, ErrConflict):
+		default:
+			t.Fatalf("concurrent CreateWorld unexpected error: %v", err)
+		}
+	}
+	if wins != 1 || raceWorld == nil || raceWorld.ID == 0 {
+		t.Fatalf("concurrent CreateWorld: winners=%d errs=%v", wins, errs)
+	}
+	created = append(created, raceWorld.ID)
+
+	w1 := &World{Name: "wp09-world-a-" + suffix, Seed: 11, WW: 40, WH: 12, SpawnX: 5, SpawnY: 5}
+	if err := rel.CreateWorld(ctx, w1); err != nil {
+		t.Fatalf("create world a: %v", err)
+	}
+	created = append(created, w1.ID)
+	w2 := &World{Name: "wp09-world-b-" + suffix, Seed: 22, WW: 40, WH: 12, SpawnX: 5, SpawnY: 5}
+	if err := rel.CreateWorld(ctx, w2); err != nil {
+		t.Fatalf("create world b: %v", err)
+	}
+	created = append(created, w2.ID)
+
+	// --- UpsertObject validation ---
+	if err := rel.UpsertObject(ctx, nil); err == nil {
+		t.Fatal("nil object must be rejected")
+	}
+	badObjects := []*WorldObject{
+		{WorldID: w1.ID, Kind: "hut", Name: "x"},
+		{WorldID: w1.ID, Kind: ObjectVillage, Name: "x", Radius: -1},
+		{WorldID: w1.ID, Kind: ObjectVillage, Name: "x", Radius: maxObjectRadius + 1},
+		{WorldID: w1.ID, Kind: ObjectEdit, Name: "x", Tiles: json.RawMessage(`[{"x":`)},
+		{WorldID: w1.ID, Kind: ObjectEdit, Name: "x", Tiles: json.RawMessage(`{"x":1}`)},
+		{WorldID: w1.ID, Kind: ObjectVillage, Name: "x", Payload: json.RawMessage(`[1]`)},
+		{WorldID: 999999999, Kind: ObjectVillage, Name: "x"},
+	}
+	for i, o := range badObjects {
+		if err := rel.UpsertObject(ctx, o); err == nil {
+			t.Fatalf("invalid object case %d accepted: %+v", i, o)
+		}
+	}
+	missingWorldObj := &WorldObject{WorldID: 999999999, Kind: ObjectVillage, Name: "ghost"}
+	if err := rel.UpsertObject(ctx, missingWorldObj); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("object for missing world should ErrNotFound, got %v", err)
+	}
+
+	// --- deterministic ListObjects order + world-scoped edit ---
+	objs := make([]*WorldObject, 3)
+	for i := range objs {
+		objs[i] = &WorldObject{
+			WorldID: w1.ID, Kind: ObjectVillage, Name: fmt.Sprintf("obj-%d", i), Radius: 4,
+		}
+		if i == 1 {
+			objs[i].Kind = ObjectEnemyGroup
+		}
+		if err := rel.UpsertObject(ctx, objs[i]); err != nil {
+			t.Fatalf("insert object %d: %v", i, err)
+		}
+		if objs[i].ID == 0 {
+			t.Fatalf("object %d id not assigned", i)
+		}
+		if string(objs[i].Tiles) != "[]" || string(objs[i].Payload) != "{}" {
+			t.Fatalf("object %d defaults not applied: tiles=%s payload=%s", i, objs[i].Tiles, objs[i].Payload)
+		}
+	}
+	// edit the first row (updated_at changes) — list order stays by id
+	objs[0].Name = "obj-0-edited"
+	if err := rel.UpsertObject(ctx, objs[0]); err != nil {
+		t.Fatalf("edit object 0: %v", err)
+	}
+	listed, err := rel.ListObjects(ctx, w1.ID)
+	if err != nil {
+		t.Fatalf("list objects: %v", err)
+	}
+	if len(listed) != len(objs) {
+		t.Fatalf("list objects len=%d want %d", len(listed), len(objs))
+	}
+	for i, o := range listed {
+		if o.ID != objs[i].ID {
+			t.Fatalf("ListObjects order broken at %d: got id %d want %d", i, o.ID, objs[i].ID)
+		}
+	}
+	if listed[0].Name != "obj-0-edited" {
+		t.Fatalf("edit not persisted: %+v", listed[0])
+	}
+	filtered, err := rel.ListObjects(ctx, w1.ID, ObjectVillage)
+	if err != nil || len(filtered) != 2 {
+		t.Fatalf("kind filter: len=%d err=%v", len(filtered), err)
+	}
+	for i := 1; i < len(filtered); i++ {
+		if filtered[i-1].ID >= filtered[i].ID {
+			t.Fatalf("filtered ListObjects not ordered by id: %+v", filtered)
+		}
+	}
+	// editing a row with the wrong world_id must not touch it
+	cross := *objs[0]
+	cross.WorldID = w2.ID
+	cross.Name = "hijacked"
+	if err := rel.UpsertObject(ctx, &cross); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-world edit should ErrNotFound, got %v", err)
+	}
+	listed, _ = rel.ListObjects(ctx, w1.ID)
+	if listed[0].Name != "obj-0-edited" {
+		t.Fatalf("cross-world edit mutated row: %+v", listed[0])
+	}
+
+	// --- PutObjectState validation / missing object ---
+	if err := rel.PutObjectState(ctx, nil); err == nil {
+		t.Fatal("nil object state must be rejected")
+	}
+	if err := rel.PutObjectState(ctx, &ObjectState{ObjectID: 999999999, State: json.RawMessage(`{"hp":1}`)}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("state for missing object should ErrNotFound, got %v", err)
+	}
+	if err := rel.PutObjectState(ctx, &ObjectState{ObjectID: objs[1].ID, State: json.RawMessage(`[1]`)}); err == nil {
+		t.Fatal("non-object state must be rejected")
+	}
+	st := &ObjectState{ObjectID: objs[1].ID}
+	if err := rel.PutObjectState(ctx, st); err != nil {
+		t.Fatalf("put default state: %v", err)
+	}
+	if string(st.State) != "{}" {
+		t.Fatalf("empty state should default to {}, got %s", st.State)
+	}
+
+	// --- concurrent ActivateWorld: all succeed, exactly one active ---
+	actErrs := concurrentCall(t, 8, func(i int) error {
+		if i%2 == 0 {
+			return rel.ActivateWorld(ctx, w1.ID)
+		}
+		return rel.ActivateWorld(ctx, w2.ID)
+	})
+	for i, err := range actErrs {
+		if err != nil {
+			t.Fatalf("concurrent ActivateWorld %d: %v", i, err)
+		}
+	}
+	if n := countActiveWorlds(rel); n != 1 {
+		t.Fatalf("expected exactly one active world after concurrent activation, got %d", n)
+	}
+	active, err := rel.ActiveWorld(ctx)
+	if err != nil || (active.ID != w1.ID && active.ID != w2.ID) {
+		t.Fatalf("active world after concurrent activation: %+v err=%v", active, err)
+	}
+	if err := rel.ActivateWorld(ctx, 999999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("activating missing world should ErrNotFound, got %v", err)
+	}
+	still, err := rel.ActiveWorld(ctx)
+	if err != nil || still.ID != active.ID {
+		t.Fatalf("failed ActivateWorld changed active world: %+v err=%v", still, err)
+	}
 }

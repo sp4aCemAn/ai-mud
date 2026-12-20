@@ -215,6 +215,15 @@ func TestIntegrationRelational(t *testing.T) {
 	if rec[0].ID != g.ID {
 		t.Fatalf("newest-first ordering broken: first id %d, saved %d", rec[0].ID, g.ID)
 	}
+	for _, limit := range []int{0, -3} {
+		out, err := r.RecentGenerations(ctx, limit)
+		if err != nil || len(out) != 0 {
+			t.Fatalf("RecentGenerations(%d): len=%d err=%v (want empty/nil)", limit, len(out), err)
+		}
+	}
+	if huge, err := r.RecentGenerations(ctx, 1<<20); err != nil || len(huge) > maxListLimit {
+		t.Fatalf("RecentGenerations(huge): len=%d err=%v", len(huge), err)
+	}
 }
 
 func TestIntegrationDocument(t *testing.T) {
