@@ -6,33 +6,70 @@ on:
     - cron: "0 2 * * *"   # nightly
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   deployed-smoke:
     name: deployed-contract API smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: stable
+          go-version-file: go.mod
+          check-latest: false
+
+      - name: create ephemeral compose env
+        env:
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          AIMUD_ADMIN_TOKEN: ${{ secrets.AIMUD_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          POSTGRES_USER="${POSTGRES_USER:-aimud}"
+          if [ -z "${POSTGRES_PASSWORD:-}" ]; then
+            POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+            echo "::add-mask::$POSTGRES_PASSWORD"
+          fi
+          if [ -z "${AIMUD_ADMIN_TOKEN:-}" ]; then
+            AIMUD_ADMIN_TOKEN="$(openssl rand -hex 32)"
+            echo "::add-mask::$AIMUD_ADMIN_TOKEN"
+          fi
+          umask 077
+          {
+            printf 'POSTGRES_USER=%s\n' "$POSTGRES_USER"
+            printf 'POSTGRES_PASSWORD=%s\n' "$POSTGRES_PASSWORD"
+            printf 'AIMUD_ADMIN_TOKEN=%s\n' "$AIMUD_ADMIN_TOKEN"
+          } > .env
+          printf 'AIMUD_ADMIN_TOKEN=%s\n' "$AIMUD_ADMIN_TOKEN" >> "$GITHUB_ENV"
 
       # build the image and boot the whole stack — up -d --build, never start
       # (compose start silently reuses a stale image — DEBUG_STATE gotcha)
       - name: build and boot the stack
-        run: docker compose -f build/compose.yaml up -d --build
+        run: docker compose --env-file .env -f build/compose.yaml up -d --build
 
       - name: wait for healthz
         run: |
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8081/healthz; then exit 0; fi
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8081/healthz >/dev/null; then break; fi
             sleep 1
           done
-          echo "::error::healthz never went green"
-          docker compose -f build/compose.yaml logs gamemaster
-          exit 1
+          if ! curl -sf http://127.0.0.1:8081/healthz >/dev/null; then
+            echo "::error::healthz never went green"
+            docker compose --env-file .env -f build/compose.yaml logs gamemaster || true
+            exit 1
+          fi
 
       - name: run stored smokes (deployed contract)
         env:
@@ -40,12 +77,27 @@ jobs:
           GAME_SMOKE_LIVE_ONLY: "1"
         run: go test ./tests/smokes -count=1
 
-      # debugging output: world snapshot + gamemaster logs, kept on failure
+      # debugging output: world snapshot + gamemaster logs, kept on failure.
+      # AIMUD_ADMIN_TOKEN is supplied by the header without echoing it; avoid
+      # shell tracing in this step.
       - name: capture world snapshot and server logs
         if: always()
         run: |
-          curl -s http://127.0.0.1:8081/api/world | tee world.json || true
-          docker compose -f build/compose.yaml logs gamemaster | tee gamemaster.log
+          if [ -n "${AIMUD_ADMIN_TOKEN:-}" ]; then
+            curl -sS -H "Authorization: Bearer ${AIMUD_ADMIN_TOKEN}" \
+              http://127.0.0.1:8081/api/world > world.json || true
+          else
+            : > world.json
+          fi
+          if [ -f .env ]; then
+            docker compose --env-file .env -f build/compose.yaml logs gamemaster | tee gamemaster.log || true
+          else
+            : > gamemaster.log
+          fi
+
+      - name: remove ephemeral compose env
+        if: always()
+        run: rm -f .env
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()

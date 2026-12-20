@@ -1,0 +1,67 @@
+name: storage-tests (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      test-command:
+        description: Shell command run against the pinned Postgres/docdb services
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  storage-tests:
+    name: postgres service tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    services:
+      # the relational side — same image digest as build/compose.yaml
+      postgres:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_USER: aimud
+          POSTGRES_PASSWORD: aimud
+          POSTGRES_DB: aimud
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aimud"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      # the document side — second postgres instance used as a jsonb store
+      docdb:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_USER: aimud
+          POSTGRES_PASSWORD: aimud
+          POSTGRES_DB: aimud_docs
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U aimud"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+
+      - name: run storage-backed tests
+        env:
+          STORAGE_INTEGRATION: "1"
+          # aimud is the superuser created by the service container, so the
+          # WP-19 isolated CREATE SCHEMA/DROP SCHEMA tests work as designed.
+          POSTGRES_DSN: postgres://aimud:aimud@localhost:5432/aimud?sslmode=disable
+          DOCUMENT_DSN: postgres://aimud:aimud@localhost:5433/aimud_docs?sslmode=disable
+        run: ${{ inputs.test-command }}

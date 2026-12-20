@@ -86,8 +86,30 @@ else
     echo "  run manually once DB containers are up: STORAGE_INTEGRATION=1 go test ./internal/storage -count=1" >&2
 fi
 
+# Live smokes need the same AIMUD_ADMIN_TOKEN the server was configured
+# with (WP-02/WP-21). Read only that key from the untracked repo-root .env
+# without executing the file or echoing its value; an exported token wins.
+env_admin_token=""
+if [ -f "$ENV_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            AIMUD_ADMIN_TOKEN=*) env_admin_token="${line#AIMUD_ADMIN_TOKEN=}" ;;
+            "export AIMUD_ADMIN_TOKEN="*) env_admin_token="${line#export AIMUD_ADMIN_TOKEN=}" ;;
+        esac
+    done < "$ENV_FILE"
+    case "$env_admin_token" in
+        \"*\") env_admin_token="${env_admin_token#\"}"; env_admin_token="${env_admin_token%\"}" ;;
+        \'*\') env_admin_token="${env_admin_token#\'}"; env_admin_token="${env_admin_token%\'}" ;;
+    esac
+fi
+export AIMUD_ADMIN_TOKEN="${AIMUD_ADMIN_TOKEN:-$env_admin_token}"
+
 if curl -fsS -m 2 http://127.0.0.1:8081/healthz >/dev/null 2>&1; then
     say "deployed contract suite (the live stack)"
+    if [ -z "${AIMUD_ADMIN_TOKEN:-}" ]; then
+        warn "AIMUD_ADMIN_TOKEN is not set and not in $ENV_FILE; live smoke will fail"
+    fi
     GAME_SMOKE_LIVE_ONLY=1 GAME_SMOKE_URL=http://127.0.0.1:8081 \
         go test ./tests/smokes -count=1
 else

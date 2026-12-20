@@ -11,21 +11,31 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: linter-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   golangci-lint:
     name: lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       # Step 1: Check out your code (actions pinned to commit SHAs — supply-chain;
       # the tag in the comment is the resolved release, bump it via Dependabot)
       - name: Check out code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      # Step 2: Set up the Go environment
+      # Step 2: Set up the Go environment (pinned to go.mod)
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: stable
+          go-version-file: go.mod
+          check-latest: false
 
       # Step 3: Run the golangci-lint action
       - name: Run golangci-lint
