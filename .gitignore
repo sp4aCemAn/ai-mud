@@ -39,3 +39,8 @@ debug
 *passwd*
 pawssword*
 tests/tmp/
+
+# --- transcripts / scratch artifacts ---
+opencodechats/
+tests/smoke/probes/
+tests/perf_repro/logs/
