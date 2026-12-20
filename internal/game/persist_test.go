@@ -140,3 +140,136 @@ func TestResizeKeepsPersistedContent(t *testing.T) {
 		t.Fatal("resize must bump the render version")
 	}
 }
+
+// --- WP-06 replay/fight lifecycle --------------------------------------------
+
+func startReplayFight(t *testing.T, s *Server, fp string) (enemyID int, fight int) {
+	t.Helper()
+	s.Join(fp, "guest")
+	rows := s.Enemies()
+	if len(rows) == 0 {
+		t.Fatal("no live enemy to fight")
+	}
+	e := rows[0]
+	s.playersMu.Lock()
+	s.players[fp].X, s.players[fp].Y = e.X-1, e.Y
+	s.playersMu.Unlock()
+	if _, ok := s.Move(fp, 1, 0); !ok {
+		t.Fatal("move onto enemy failed")
+	}
+	res := s.Command(fp, "noop", 0)
+	if res.Fight == nil {
+		t.Fatal("fight did not open")
+	}
+	return e.ID, res.Fight.EnemyID
+}
+
+// assertFightsPointLive fails if any fight is nil or references an enemy
+// that is not in the live map, and returns the caller's fight record.
+func assertFightsPointLive(t *testing.T, s *Server, fp string) *Fight {
+	t.Helper()
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	for id, f := range s.state.fights {
+		if f == nil || s.state.enemies[f.EnemyID] == nil {
+			t.Fatalf("stale fight %q -> %+v (live enemies=%+v)", id, f, s.state.enemies)
+		}
+	}
+	return s.state.fights[fp]
+}
+
+func TestReplayDuringFightPreservesLiveEnemyIDs(t *testing.T) {
+	s := NewServerWorld(WorldSpec{
+		ID: 9, Name: "replay fight", Seed: 20260909, WW: WorldW, WH: WorldH,
+		Objects: []storage.WorldObject{{
+			ID: 7, Kind: storage.ObjectEnemyGroup, Name: "held group",
+			HomeX: 10, HomeY: 5, Payload: json.RawMessage(`{"count":2,"level":1}`),
+		}},
+	})
+	// grow the plane after flattening? flatten keeps the world rect and
+	// this authored row remains live; a resize triggers replayContentReared.
+	s.DebugFlattenWorld()
+	s.replayContent()
+	enemyID, fightEnemyID := startReplayFight(t, s, "fp")
+	if fightEnemyID != enemyID {
+		t.Fatalf("fight enemy ID = %d, want live id %d", fightEnemyID, enemyID)
+	}
+
+	s.Resize("fp", WorldW+6, WorldH+2)
+	live := s.Enemies()
+	found := false
+	for _, e := range live {
+		if e.ID == enemyID && e.Name == "held group" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("replay did not preserve authored enemy id %d: %+v", enemyID, live)
+	}
+	f := assertFightsPointLive(t, s, "fp")
+	if f == nil || f.EnemyID != enemyID {
+		t.Fatalf("fight after replay = %+v, want enemy %d", f, enemyID)
+	}
+
+	// The next attack still resolves against the live enemy cleanly.
+	act := s.Command("fp", "attack", 0)
+	if len(act.Events) == 0 || act.Fight == nil || act.Fight.EnemyID != enemyID {
+		t.Fatalf("attack after replay failed: fight=%+v events=%v", act.Fight, act.Events)
+	}
+	assertFightsPointLive(t, s, "fp")
+
+	// Removing the authored enemy row replays without it: the fight must
+	// be cleared and the next action must be a clean no-hostile result.
+	if err := s.RemoveObject(7); err != nil {
+		t.Fatalf("remove authored enemy row: %v", err)
+	}
+	s.playersMu.Lock()
+	openCount := len(s.state.fights)
+	_, hadFight := s.state.fights["fp"]
+	s.playersMu.Unlock()
+	if openCount != 0 || hadFight {
+		t.Fatalf("removal replay left stale fights: %+v", s.state.fights)
+	}
+	after := s.Command("fp", "attack", 0)
+	if after.Fight != nil || len(after.Events) == 0 {
+		t.Fatalf("attack after removal replay: fight=%+v events=%v", after.Fight, after.Events)
+	}
+}
+
+func TestReplayVillageGateSurvivesTerrainEdit(t *testing.T) {
+	orders := []struct {
+		name    string
+		objects []storage.WorldObject
+	}{
+		{
+			name: "village then edit",
+			objects: []storage.WorldObject{
+				{ID: 10, Kind: storage.ObjectVillage, Name: "gatehold", HomeX: 15, HomeY: 5, Radius: 4},
+				{ID: 11, Kind: storage.ObjectEdit, Name: "road", Tiles: json.RawMessage(`[{"x":15,"y":5,"g":","},{"x":16,"y":6,"g":"T"}]`)},
+			},
+		},
+		{
+			name: "edit then village",
+			objects: []storage.WorldObject{
+				{ID: 11, Kind: storage.ObjectEdit, Name: "road", Tiles: json.RawMessage(`[{"x":15,"y":5,"g":","},{"x":16,"y":6,"g":"T"}]`)},
+				{ID: 10, Kind: storage.ObjectVillage, Name: "gatehold", HomeX: 15, HomeY: 5, Radius: 4},
+			},
+		},
+	}
+	for _, ord := range orders {
+		t.Run(ord.name, func(t *testing.T) {
+			s := NewServerWorld(WorldSpec{
+				Name: "gate replay", Seed: 20260909, WW: WorldW, WH: WorldH, Objects: ord.objects,
+			})
+			if got := s.state.tileAt(15, 5); got != tileGate {
+				t.Fatalf("village gate overwritten by terrain edit: tile %q", string(got))
+			}
+			if got := s.state.tileAt(16, 6); got != 'T' {
+				t.Fatalf("terrain edit not applied beside the gate: tile %q", string(got))
+			}
+			if tid := s.townAt(15, 5); tid != 10 {
+				t.Fatalf("gate tile does not resolve to town 10: got %d", tid)
+			}
+		})
+	}
+}

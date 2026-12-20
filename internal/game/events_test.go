@@ -1,6 +1,7 @@
 package game
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -119,3 +120,53 @@ func TestAnnounceAndWorldSummary(t *testing.T) {
 }
 
 func intPtr(n int) *int { return &n }
+
+// --- WP-06 fight lifecycle ----------------------------------------------------
+
+func TestDespawnEnemyDuringFightClearsFight(t *testing.T) {
+	s := NewServer()
+	s.DebugFlattenWorld()
+	s.Join("fp", "guest")
+	sum := s.WorldSummary("")
+	ex, ey := sum.SpawnX+2, sum.SpawnY
+	e, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{
+		Name: "doomed choir", Count: 2, Level: 1, X: &ex, Y: &ey,
+	})
+	if err != nil {
+		t.Fatalf("spawn enemy: %v", err)
+	}
+	s.playersMu.Lock()
+	s.players["fp"].X, s.players["fp"].Y = ex-1, ey
+	s.playersMu.Unlock()
+	if _, ok := s.Move("fp", 1, 0); !ok {
+		t.Fatal("move onto enemy failed")
+	}
+	before := s.Command("fp", "noop", 0)
+	if before.Fight == nil || before.Fight.EnemyID != e.ID {
+		t.Fatalf("fight not opened against spawned enemy %d: %+v", e.ID, before.Fight)
+	}
+
+	if !s.DespawnEnemy(e.ID) {
+		t.Fatal("despawn of live enemy must succeed")
+	}
+	s.playersMu.Lock()
+	_, open := s.state.fights["fp"]
+	fightCount := len(s.state.fights)
+	s.playersMu.Unlock()
+	if open || fightCount != 0 {
+		t.Fatalf("despawn left stale fights: open=%v count=%d", open, fightCount)
+	}
+
+	// The next fight action returns a clean result instead of panicking.
+	after := s.Command("fp", "attack", 0)
+	if after.Fight != nil {
+		t.Fatalf("fight should be ended after despawn: %+v", after.Fight)
+	}
+	if len(after.Events) == 0 {
+		t.Fatal("attack after despawn should return an event")
+	}
+	if joined := strings.Join(after.Events, "\n"); !strings.Contains(joined, "nothing hostile") &&
+		!strings.Contains(joined, "gone") {
+		t.Fatalf("unexpected attack event after despawn: %v", after.Events)
+	}
+}

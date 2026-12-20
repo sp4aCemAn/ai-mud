@@ -248,3 +248,360 @@ func waterTile(w *worldState) (int, int) {
 	}
 	return -1, -1
 }
+
+// --- WP-06 lifecycle regressions ---------------------------------------------
+
+func TestPlaceObjectRejectsAsymmetricAnchors(t *testing.T) {
+	fs := newFakeStore(11)
+	s := fs.startWorld(t, 11)
+	sum := s.WorldSummary("")
+	sx, sy := sum.SpawnX, sum.SpawnY
+	otherX, otherY := sx+1, sy
+
+	cases := []struct {
+		name string
+		spec ObjectSpec
+	}{
+		{
+			name: "x set y nil",
+			spec: ObjectSpec{Kind: storage.ObjectMerchant, Name: "half anchor", X: &otherX},
+		},
+		{
+			name: "y set x nil",
+			spec: ObjectSpec{Kind: storage.ObjectMerchant, Name: "half anchor", Y: &otherY},
+		},
+	}
+	for _, tc := range cases {
+		t.Run("place/"+tc.name, func(t *testing.T) {
+			if _, err := s.PlaceObject(tc.spec); err == nil {
+				t.Fatalf("PlaceObject accepted asymmetric anchor: %+v", tc.spec)
+			}
+		})
+		t.Run("row/"+tc.name, func(t *testing.T) {
+			if _, err := toObjectRow(tc.spec, 11); err == nil {
+				t.Fatalf("toObjectRow accepted asymmetric anchor: %+v", tc.spec)
+			}
+		})
+	}
+	if len(fs.rows) != 0 {
+		t.Fatalf("rejected anchor attempts persisted rows: %+v", fs.rows)
+	}
+
+	// both-or-neither anchors are accepted.
+	both, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectMerchant, Name: "anchored peddler",
+		X: &sx, Y: &sy})
+	gave(t, err, "place with both anchors")
+	if both.X != sx || both.Y != sy {
+		t.Fatalf("anchored placement landed at (%d,%d), want (%d,%d)", both.X, both.Y, sx, sy)
+	}
+	row, err := toObjectRow(ObjectSpec{Kind: storage.ObjectMerchant, Name: "row both", X: &sx, Y: &sy}, 11)
+	if err != nil || row.HomeX != sx || row.HomeY != sy {
+		t.Fatalf("toObjectRow both anchors: row=%+v err=%v", row, err)
+	}
+	none, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectMerchant, Name: "random peddler"})
+	gave(t, err, "place with no anchor")
+	if none.ID == 0 {
+		t.Fatal("random placement missing ID")
+	}
+	row, err = toObjectRow(ObjectSpec{Kind: storage.ObjectMerchant, Name: "row none"}, 11)
+	if err != nil || row.HomeX != 0 || row.HomeY != 0 {
+		t.Fatalf("toObjectRow no anchors: row=%+v err=%v", row, err)
+	}
+}
+
+// enterRuntimeVillage places a village and walks the player onto its
+// door so tests exercise the real Move path rather than a forced ref.
+func enterRuntimeVillage(t *testing.T, s *Server, fp string, data json.RawMessage) storage.WorldObject {
+	t.Helper()
+	if fp != "" {
+		s.Join(fp, "guest")
+	}
+	obj, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectVillage, Name: "runtime hold", Radius: 4, Data: data,
+	})
+	gave(t, err, "place runtime village")
+	s.playersMu.Lock()
+	p := s.players[fp]
+	p.X, p.Y = obj.X-1, obj.Y
+	s.playersMu.Unlock()
+	moved, ok := s.Move(fp, 1, 0)
+	if !ok || moved.townRef == nil || moved.townRef.TownID != obj.ID {
+		t.Fatalf("player did not enter town %d: ok=%v ref=%+v", obj.ID, ok, moved.townRef)
+	}
+	return storage.WorldObject{ID: obj.ID, Kind: storage.ObjectVillage, Name: obj.Name,
+		HomeX: obj.X, HomeY: obj.Y, Radius: obj.Radius}
+}
+
+func seedTownOverlays(t *testing.T, s *Server, fp string) {
+	t.Helper()
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	if s.talks == nil {
+		s.talks = map[string]*Talk{}
+	}
+	if s.stayOffers == nil {
+		s.stayOffers = map[string]*Stay{}
+	}
+	if s.storeOf == nil {
+		s.storeOf = map[string]string{}
+	}
+	s.talks[fp] = &Talk{Name: "ghost"}
+	s.stayOffers[fp] = &Stay{Offer: true}
+	s.storeOf[fp] = "town:0:ghost"
+}
+
+func assertTownOverlaysCleared(t *testing.T, s *Server, fp string) {
+	t.Helper()
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	_, hasTalk := s.talks[fp]
+	_, hasOffer := s.stayOffers[fp]
+	_, hasStore := s.storeOf[fp]
+	_, hasStay := s.stays[fp]
+	if hasTalk || hasOffer || hasStore || hasStay {
+		t.Fatalf("town-bound overlays not cleared: talk=%v offer=%v store=%v stay=%v",
+			hasTalk, hasOffer, hasStore, hasStay)
+	}
+}
+
+func TestVillageRemovalFreesInsidePlayerAndClearsOverlays(t *testing.T) {
+	for _, loaded := range []bool{false, true} {
+		name := "memory"
+		if loaded {
+			name = "persisted"
+		}
+		t.Run(name, func(t *testing.T) {
+			var s *Server
+			var fs *fakeStore
+			if loaded {
+				fs = newFakeStore(21)
+				s = fs.startWorld(t, 21)
+			} else {
+				s = NewServerWorld(WorldSpec{Name: "village remove memory", Seed: 20260909, WW: WorldW, WH: WorldH})
+			}
+			obj := enterRuntimeVillage(t, s, "fp", nil)
+			seedTownOverlays(t, s, "fp")
+			s.playersMu.Lock()
+			if s.stays == nil {
+				s.stays = map[string]*Stay{}
+			}
+			s.stays["fp"] = &Stay{TownName: obj.Name}
+			s.playersMu.Unlock()
+
+			if err := lockTimeout(t, "RemoveObject village", func() error {
+				return s.RemoveObject(obj.ID)
+			}); err != nil {
+				t.Fatalf("remove village: %v", err)
+			}
+			if loaded && fs.has(obj.ID) {
+				t.Fatalf("village row survived removal: %+v", fs.rows)
+			}
+
+			// the player is returned to the world anchor immediately, with
+			// no dangling townRef.
+			got, ok := s.State("fp")
+			if !ok {
+				t.Fatal("player vanished with the town")
+			}
+			if got.townRef != nil {
+				t.Fatalf("townRef survived village removal: %+v", got.townRef)
+			}
+			if got.X != obj.HomeX-1 || got.Y != obj.HomeY {
+				t.Fatalf("player not returned to world anchor: (%d,%d) want (%d,%d)",
+					got.X, got.Y, obj.HomeX-1, obj.HomeY)
+			}
+			assertTownOverlaysCleared(t, s, "fp")
+
+			// Command and a step after the mutation are clean and outside.
+			res := lockTimeout(t, "Command noop after village removal", func() Result {
+				return s.Command("fp", "noop", 0)
+			})
+			if res.World.W != WorldW || res.World.H != WorldH {
+				t.Fatalf("command world after removal: got %dx%d want %dx%d",
+					res.World.W, res.World.H, WorldW, WorldH)
+			}
+			if res.Fight != nil || res.Talk != nil || res.Stay != nil || res.Shop != nil {
+				t.Fatalf("stale overlays after removal: %+v", res)
+			}
+			if !strings.Contains(strings.Join(res.Events, "\n"), "vanished") {
+				t.Fatalf("expected vanished-town event, got %v", res.Events)
+			}
+			moved := lockTimeout(t, "Move after village removal", func() lockedMoveResult {
+				p, ok := s.Move("fp", 1, 0)
+				return lockedMoveResult{player: p, ok: ok}
+			})
+			if !moved.ok {
+				t.Fatal("move after village removal failed")
+			}
+			if moved.player.townRef != nil {
+				t.Fatalf("walking over the removed door re-entered a town: %+v", moved.player.townRef)
+			}
+		})
+	}
+}
+
+func TestVillageUpdateFreesInsidePlayerAndClearsOverlays(t *testing.T) {
+	for _, loaded := range []bool{false, true} {
+		name := "memory"
+		if loaded {
+			name = "persisted"
+		}
+		t.Run(name, func(t *testing.T) {
+			var s *Server
+			if loaded {
+				fs := newFakeStore(23)
+				s = fs.startWorld(t, 23)
+			} else {
+				s = NewServerWorld(WorldSpec{Name: "village update memory", Seed: 20260909, WW: WorldW, WH: WorldH})
+			}
+			obj := enterRuntimeVillage(t, s, "fp", nil)
+			seedTownOverlays(t, s, "fp")
+
+			newName := "renamed hold"
+			updated, err := s.UpdateObject(obj.ID, ObjectPatch{Name: &newName})
+			if err != nil {
+				t.Fatalf("update village: %v", err)
+			}
+			if updated.Name != newName {
+				t.Fatalf("update readback name = %q, want %q", updated.Name, newName)
+			}
+
+			got, ok := s.State("fp")
+			if !ok {
+				t.Fatal("player vanished with the town update")
+			}
+			if got.townRef != nil {
+				t.Fatalf("townRef survived village update: %+v", got.townRef)
+			}
+			if got.X != obj.HomeX-1 || got.Y != obj.HomeY {
+				t.Fatalf("player not returned to world anchor: (%d,%d) want (%d,%d)",
+					got.X, got.Y, obj.HomeX-1, obj.HomeY)
+			}
+			assertTownOverlaysCleared(t, s, "fp")
+
+			s.playersMu.Lock()
+			row, hasRow := s.townRows[obj.ID]
+			s.playersMu.Unlock()
+			if !hasRow || row.Name != newName {
+				t.Fatalf("updated village row not registered: row=%+v has=%v", row, hasRow)
+			}
+
+			res := lockTimeout(t, "Command noop after village update", func() Result {
+				return s.Command("fp", "noop", 0)
+			})
+			if res.World.W != WorldW || res.World.H != WorldH {
+				t.Fatalf("command world after update: got %dx%d want %dx%d",
+					res.World.W, res.World.H, WorldW, WorldH)
+			}
+			if res.Fight != nil || res.Talk != nil || res.Stay != nil || res.Shop != nil {
+				t.Fatalf("stale overlays after update: %+v", res)
+			}
+
+			// Stepping onto the rebuilt door enters the updated town cleanly.
+			entered := lockTimeout(t, "Move into updated village", func() lockedMoveResult {
+				p, ok := s.Move("fp", 1, 0)
+				return lockedMoveResult{player: p, ok: ok}
+			})
+			if !entered.ok || entered.player.townRef == nil || entered.player.townRef.TownID != obj.ID {
+				t.Fatalf("updated village not re-enterable: ok=%v ref=%+v", entered.ok, entered.player.townRef)
+			}
+		})
+	}
+}
+
+func TestUpdateObjectDuringFightNoStaleEnemyID(t *testing.T) {
+	for _, loaded := range []bool{false, true} {
+		name := "memory"
+		if loaded {
+			name = "persisted-replay"
+		}
+		t.Run(name, func(t *testing.T) {
+			var s *Server
+			if loaded {
+				fs := newFakeStore(31)
+				s = fs.startWorld(t, 31)
+			} else {
+				s = NewServer()
+			}
+			s.DebugFlattenWorld()
+			s.Join("fp", "guest")
+			sum := s.WorldSummary("")
+			ex, ey := sum.SpawnX+2, sum.SpawnY
+			obj, err := s.PlaceObject(ObjectSpec{
+				Kind: storage.ObjectEnemyGroup, Name: "held choir",
+				X: &ex, Y: &ey, Data: json.RawMessage(`{"count":2,"level":1}`),
+			})
+			gave(t, err, "place enemy for fight update")
+
+			s.playersMu.Lock()
+			s.players["fp"].X, s.players["fp"].Y = ex-1, ey
+			s.playersMu.Unlock()
+			if _, ok := s.Move("fp", 1, 0); !ok {
+				t.Fatal("move onto enemy failed")
+			}
+			before := s.Command("fp", "noop", 0)
+			if before.Fight == nil {
+				t.Fatal("fight did not open")
+			}
+			oldEnemyID := before.Fight.EnemyID
+
+			if _, err := s.UpdateObject(obj.ID, ObjectPatch{
+				Data: rawMsg(`{"count":4,"level":2}`),
+			}); err != nil {
+				t.Fatalf("update enemy row during fight: %v", err)
+			}
+
+			// Every surviving fight must point at a live enemy row, never an
+			// old/new/missing ID left behind by the replay.
+			s.playersMu.Lock()
+			for fp, f := range s.state.fights {
+				if f == nil || s.state.enemies[f.EnemyID] == nil {
+					s.playersMu.Unlock()
+					t.Fatalf("stale fight for %q after update: %+v (enemies=%+v)", fp, f, s.state.enemies)
+				}
+				if s.state.enemies[f.EnemyID].ObjID != obj.ID {
+					s.playersMu.Unlock()
+					t.Fatalf("fight points at unrelated enemy: %+v", f)
+				}
+			}
+			liveFight := s.state.fights["fp"]
+			s.playersMu.Unlock()
+			if loaded {
+				if liveFight == nil {
+					t.Fatal("persisted replay unnecessarily ended an unrelated live fight")
+				}
+				if liveFight.EnemyID != oldEnemyID {
+					t.Fatalf("replay minted new enemy ID mid-fight: old=%d new=%d",
+						oldEnemyID, liveFight.EnemyID)
+				}
+			} else if liveFight != nil {
+				t.Fatalf("memory-mode rebuild left a fight open: %+v", liveFight)
+			}
+
+			// Playing the fight after the update must not panic and any
+			// returned fight must still reference a live enemy.
+			act := s.Command("fp", "attack", 0)
+			if len(act.Events) == 0 {
+				t.Fatal("fight action returned no events")
+			}
+			if loaded {
+				if act.Fight == nil {
+					t.Fatalf("fight disappeared after valid update: %+v", act.Events)
+				}
+				if act.Fight.EnemyID != oldEnemyID {
+					t.Fatalf("fight action changed enemy ID: got %d want %d", act.Fight.EnemyID, oldEnemyID)
+				}
+			} else if act.Fight != nil {
+				t.Fatalf("memory-mode fight should be over: %+v", act.Fight)
+			}
+			if act.Fight != nil {
+				s.playersMu.Lock()
+				_, live := s.state.enemies[act.Fight.EnemyID]
+				s.playersMu.Unlock()
+				if !live {
+					t.Fatalf("returned fight points at missing enemy: %+v", act.Fight)
+				}
+			}
+		})
+	}
+}

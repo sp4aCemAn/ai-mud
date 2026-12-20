@@ -105,12 +105,14 @@ func (s *Server) DespawnEnemy(id int) bool {
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
 	w := s.state
-	if _, ok := w.enemies[id]; !ok {
+	e, ok := w.enemies[id]
+	if !ok || e == nil {
 		return false
 	}
-	name := w.enemies[id].Name
-	objID := w.enemies[id].ObjID
+	name := e.Name
+	objID := e.ObjID
 	delete(w.enemies, id)
+	s.clearFightsForEnemyLocked(id)
 	// the authored row drops with the live group (one authoritative
 	// removal — a replay will not resurrect it)
 	if objID != 0 && s.wstore != nil {
