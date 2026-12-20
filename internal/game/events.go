@@ -71,12 +71,32 @@ func (s *Server) SpawnEnemyGroup(spec SpawnEnemyGroupSpec) (Enemy, error) {
 	spec.Name = cleanName
 	x, y := 0, 0
 	if spec.X == nil || spec.Y == nil {
-		x, y = w.randomSpot()
-	} else if !w.walkableAt(*spec.X, *spec.Y) {
-		s.playersMu.Unlock()
-		return Enemy{}, errors.New("anchor tile is not walkable")
+		var ok bool
+		x, y, ok = s.pickGroupSpawnLocked(w)
+		if !ok {
+			s.playersMu.Unlock()
+			return Enemy{}, fmt.Errorf("no free spawn tile in the world region within chunk population cap %d", settleCap)
+		}
 	} else {
+		// Anchored: valid() already bounded the anchor to at/one chunk
+		// past the served rect. Absorb a negative or just-outside anchor
+		// into the served rect (bounded by growRectTo) BEFORE the
+		// walkability check so negative/edge anchors resolve on the
+		// infinite plane; truly invalid/water anchors still refuse.
+		s.absorbInto(*spec.X, *spec.Y, 0, 0)
 		x, y = *spec.X, *spec.Y
+		if !w.walkableAt(x, y) {
+			s.playersMu.Unlock()
+			return Enemy{}, errors.New("anchor tile is not walkable")
+		}
+		if s.tileOccupiedForSpawnLocked(w, x, y) {
+			s.playersMu.Unlock()
+			return Enemy{}, errors.New("anchor tile is occupied or claimed by a town door")
+		}
+		if s.spawnChunkCapReachedLocked(w, x, y) {
+			s.playersMu.Unlock()
+			return Enemy{}, fmt.Errorf("chunk population cap (%d) reached — anchor in a fresh frontier chunk", settleCap)
+		}
 	}
 	e, ok := w.spawnEnemyAt(spec.Name, spec.Count, spec.Level, x, y)
 	if !ok {
@@ -143,9 +163,11 @@ func (s *Server) DespawnEnemy(id int) bool {
 	}
 	name := e.Name
 	objID := e.ObjID
+	ex, ey := e.X, e.Y
 	store := s.wstore
 	delete(w.enemies, id)
 	s.clearFightsForEnemyLocked(id)
+	s.unbumpSettled(ex, ey) // release frontier capacity with the live group
 	// the authored row drops with the live group (one authoritative
 	// removal — a replay will not resurrect it)
 	if objID != 0 {
