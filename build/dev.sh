@@ -1,22 +1,34 @@
 #!/usr/bin/env bash
-# The developer loop: format, vet, build, unit tests, and integration
+# The developer loop: format check, vet, build, unit tests, and integration
 # tests (STORAGE_INTEGRATION against the live containers when they're
 # up). This is the TESTMAP.md chart's verification stack, scriptified:
 #
+#     gofmt -l .                (report only, never rewrites; CI parity)
+#     go vet ./...
+#     go build ./...
 #     go test ./... -count=1
 #     STORAGE_INTEGRATION=1 go test ./internal/storage -count=1
 #     GAME_SMOKE_LIVE_ONLY=1 GAME_SMOKE_URL=... go test ./tests/smokes
+#
+# Compose env: from build/ compose expects `--env-file ../.env`; from this
+# repo root that is `--env-file .env -f build/compose.yaml`. The repo-root
+# .env must define POSTGRES_USER, POSTGRES_PASSWORD, AIMUD_ADMIN_TOKEN.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-say() { printf '\n\033[1;36m==>\033[0m %s\n' "$1"; }
+ROOT="$(pwd)"
+ENV_FILE="$ROOT/.env"
+COMPOSE_FILE="$ROOT/build/compose.yaml"
 
-say "gofmt (unreadable diffs are CI failures too)"
-unformatted=$(gofmt -l internal cmd tests 2>/dev/null || true)
+say() { printf '\n\033[1;36m==>\033[0m %s\n' "$1"; }
+warn() { printf '\n\033[1;33mWARNING:\033[0m %s\n' "$1" >&2; }
+
+say "gofmt (report-only; unformatted files fail this script like CI)"
+unformatted="$(gofmt -l .)"
 if [ -n "$unformatted" ]; then
-    echo "dirty:"; echo "$unformatted"
-    gofmt -w $unformatted
-    echo "(formatted in place — re-commit)"
+    echo "error: unformatted Go files (run 'gofmt -w' on them and re-commit):" >&2
+    printf '%s\n' "$unformatted" >&2
+    exit 1
 fi
 
 say "vet"
@@ -26,18 +38,55 @@ say "build"
 go build ./...
 
 say "unit tests (go test ./... -count=1)"
-go test ./... -count=1 2>&1 | grep -v "no test files" || {
-    echo "unit suite failed"; exit 1
+go test ./... -count=1
+
+# Helper: run compose from the repo root with the same env file convention as
+# build/deploy.sh (deploy uses --env-file ../.env from build/).
+compose() {
+    if [ -f "$ENV_FILE" ]; then
+        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+    else
+        docker compose -f "$COMPOSE_FILE" "$@"
+    fi
 }
 
-if curl -sf -m 2 http://127.0.0.1:8081/../ >/dev/null 2>&1 || true; then
-    : # (the world DBs' availability is what matters below)
+storage_ready=0
+storage_skip_reason=""
+if ! command -v docker >/dev/null 2>&1; then
+    storage_skip_reason="docker is not installed/on PATH"
+elif ! docker compose version >/dev/null 2>&1; then
+    storage_skip_reason="docker compose plugin is not available"
+else
+    compose_ps=""
+    if ! compose_ps="$(compose ps --status running --services 2>/dev/null)"; then
+        compose_ps=""
+        storage_skip_reason="could not query compose services (is repo-root .env present with POSTGRES_USER, POSTGRES_PASSWORD, AIMUD_ADMIN_TOKEN?)"
+    else
+        have_postgres=0
+        have_docdb=0
+        case $'\n'"$compose_ps"$'\n' in
+            *$'\n'postgres$'\n'*) have_postgres=1 ;;
+        esac
+        case $'\n'"$compose_ps"$'\n' in
+            *$'\n'docdb$'\n'*) have_docdb=1 ;;
+        esac
+        if [ "$have_postgres" -eq 1 ] && [ "$have_docdb" -eq 1 ]; then
+            storage_ready=1
+        else
+            storage_skip_reason="compose services postgres/docdb are not both running (start the stack with build/deploy.sh)"
+        fi
+    fi
 fi
-if docker ps --format '{{.Names}}' 2>/dev/null | grep -q build-postgres-1; then
+
+if [ "$storage_ready" -eq 1 ]; then
     say "storage integration vs the live containers"
     STORAGE_INTEGRATION=1 go test ./internal/storage -count=1
+else
+    warn "SKIPPING storage integration tests: $storage_skip_reason"
+    echo "  run manually once DB containers are up: STORAGE_INTEGRATION=1 go test ./internal/storage -count=1" >&2
 fi
-if curl -sf -m 2 http://127.0.0.1:8081/healthz >/dev/null 2>&1; then
+
+if curl -fsS -m 2 http://127.0.0.1:8081/healthz >/dev/null 2>&1; then
     say "deployed contract suite (the live stack)"
     GAME_SMOKE_LIVE_ONLY=1 GAME_SMOKE_URL=http://127.0.0.1:8081 \
         go test ./tests/smokes -count=1
