@@ -1,3 +1,25 @@
+# Local/dev compose stack for ai-mud.
+#
+# Required environment (copy .env.example to an UNTRACKED .env and fill in;
+# never commit .env or real secrets):
+#   POSTGRES_USER=aimud
+#   POSTGRES_PASSWORD=<long random secret; URL-safe, or percent-encode for DSN>
+#   AIMUD_ADMIN_TOKEN=<long random secret>
+#
+# Compose interpolates variables from the shell / a .env file in the project
+# directory (the directory containing this file, build/). To use the repo-root
+# .env from build/:
+#   docker compose --env-file ../.env -f compose.yaml ...
+# or from the repo root:
+#   docker compose --env-file .env -f build/compose.yaml ...
+# All required variables fail fast with a clear message when missing.
+#
+# OA-4 note (existing volumes): changing POSTGRES_USER/POSTGRES_PASSWORD here
+# does NOT update credentials in an existing pgdata/docdata volume. Do not
+# delete or reset volumes; migrate locally as the owner (e.g. ALTER USER via
+# psql with the old password) or keep the credentials the volume was created
+# with. No automated volume reset is performed by compose or these changes.
+
 services:
   gamemaster:
     build:
@@ -11,10 +33,19 @@ services:
       docdb:
         condition: service_healthy
     environment:
-      # the two database containers on the compose network
-      # (service names as hostnames)
-      - POSTGRES_DSN=postgres://aimud:aimud@postgres:5432/aimud?sslmode=disable
-      - DOCUMENT_DSN=postgres://aimud:aimud@docdb:5432/aimud_docs?sslmode=disable
+      # the two database containers on the compose network (service names as
+      # hostnames). OA-5 local-only exception: sslmode=disable is acceptable
+      # ONLY for this loopback-bound local/dev compose stack on the private
+      # compose network; do not reuse these DSNs for remote/production hosts.
+      - POSTGRES_DSN=postgres://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/aimud?sslmode=disable
+      - DOCUMENT_DSN=postgres://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@docdb:5432/aimud_docs?sslmode=disable
+      # HTTP admin API (WP-02). Inside the container the server must listen on
+      # all interfaces so the loopback-published host port can reach it; host
+      # exposure is restricted to 127.0.0.1 by the ports mapping below.
+      - AIMUD_HTTP_ADDR=0.0.0.0:8081
+      - AIMUD_ADMIN_TOKEN=${AIMUD_ADMIN_TOKEN:?set AIMUD_ADMIN_TOKEN in .env (bearer token for /api/*)}
+      # SSH listener default inside the container is 0.0.0.0:2525; the host
+      # publish below is loopback-only.
       # localhost in the container is the container itself; these point the
       # harness at services running on the Mac host.
       # 1234 = LM Studio (google/gemma-4-e4b) — the GM PERSONA stage (lore)
@@ -31,32 +62,65 @@ services:
     volumes:
       - ../configs:/configs:ro   # harness config; container cwd is /
       # the host key lives in a volume: stable across rebuilds, so
-      # clients' known_hosts stay valid (no stale-key rejections)
+      # clients' known_hosts stay valid (no stale-key rejections).
+      # The volume is writable at /.ssh (mode 0700, owned by the non-root
+      # runtime UID 10001). Existing root-owned hostkey volumes need a one-time
+      # owner-run chown (no volume reset); fresh volumes inherit the image
+      # directory ownership.
       - hostkey:/.ssh
     networks:
       - aimessager
     ports:
-      - '2525:2525'
-      - '8081:8081'
+      # Loopback-only host publishing: SSH + HTTP admin API are never exposed
+      # off-host by default.
+      - '127.0.0.1:2525:2525'
+      - '127.0.0.1:8081:8081'
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   # relational database: schema'd data — AI generation records, world
   # records, event history
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     restart: unless-stopped
     environment:
-      # dev credentials — fine for a local stack, change before exposing
-      - POSTGRES_USER=aimud
-      - POSTGRES_PASSWORD=aimud
+      # Credentials come from the untracked .env; no defaults in YAML.
+      # Existing pgdata volumes keep the credentials they were created with —
+      # see the OA-4 note at the top of this file (no volume reset).
+      - POSTGRES_USER=${POSTGRES_USER:?set POSTGRES_USER in .env}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       - POSTGRES_DB=aimud
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:
       - aimessager
-    ports:
-      - '5432:5432'   # exposed for local dev (psql / integration tests)
+    # DB ports are NOT published off-host or on localhost by default.
+    # For local psql use `docker compose exec postgres psql ...`; for host-side
+    # integration tests expose loopback explicitly in a temporary override
+    # file (127.0.0.1:5432:5432 / 127.0.0.1:5433:5432), never 0.0.0.0.
+    user: "70:70"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /var/run/postgresql:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U aimud -d aimud"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -64,20 +128,28 @@ services:
   # document database: the same engine used as a jsonb document store —
   # schema-free user/account documents, no migrations for payload changes
   docdb:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     restart: unless-stopped
     environment:
-      - POSTGRES_USER=aimud
-      - POSTGRES_PASSWORD=aimud
+      - POSTGRES_USER=${POSTGRES_USER:?set POSTGRES_USER in .env}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       - POSTGRES_DB=aimud_docs
     volumes:
       - docdata:/var/lib/postgresql/data
     networks:
       - aimessager
-    ports:
-      - '5433:5432'   # exposed for local dev — note the host port offset
+    # Not published by default; see the note on postgres above.
+    user: "70:70"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /var/run/postgresql:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U aimud -d aimud_docs"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 3s
       retries: 10
