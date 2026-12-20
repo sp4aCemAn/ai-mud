@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"reflect"
 	"strconv"
 	"sync"
 	"time"
@@ -132,15 +133,19 @@ func NewServer() *Server {
 // The call remains as a grow-hint for legacy resize flows.
 func (s *Server) regenWorld(pw, ph int) {
 	ww, wh := dim(pw, MinW, MaxW), dim(ph, MinH, MaxH)
-	if s.state != nil && s.state.ww == ww && s.state.wh == wh {
+	// Take playersMu BEFORE reading world dims: the same-size early
+	// return used to race the grow path's writes to ww/wh.
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	w := s.state
+	if w == nil {
+		return
+	}
+	if w.ww == ww && w.wh == wh {
 		return // no-op: same size, keep the world stable
 	}
 
-	s.playersMu.Lock()
-	defer s.playersMu.Unlock()
-
 	// the world GROWS to fit a bigger board and never shrinks
-	w := s.state
 	wWW, wWH := w.ww, w.wh
 	newW, newH := max(ww, wWW), max(wh, wWH)
 	if newW == wWW && newH == wWH {
@@ -149,6 +154,9 @@ func (s *Server) regenWorld(pw, ph int) {
 	versionBefore := w.version
 	s.absorbInto(newW-1, newH-1, 0, 0)
 	s.replayContentReared(versionBefore)
+	// Resize/replay may rebuild the enemy roster; never leave a fight
+	// pointing at a record that was dropped or died during the replay.
+	s.dropInvalidFightsLocked()
 	s.landSpawnRing()
 	// players keep their positions (the world only grew)
 	for fp := range s.players {
@@ -210,19 +218,41 @@ func (s *Server) Attach(sess Session) {
 	slog.Info("session attached", "id", sess.ID())
 }
 
-// Detach removes a connected client.
+// Detach removes a connected client. If a newer session reused the same
+// ID after this one was attached, the old detach must not evict it.
 func (s *Server) Detach(sess Session) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.sessions, sess.ID())
+	if cur, ok := s.sessions[sess.ID()]; ok && sameSession(cur, sess) {
+		delete(s.sessions, sess.ID())
+	}
+	s.mu.Unlock()
 	slog.Info("session detached", "id", sess.ID())
 }
 
-// Broadcast sends a message to every attached session.
+// sameSession compares session identity safely even for uncomparable
+// Session implementations.
+func sameSession(a, b Session) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.IsValid() && vb.IsValid() && va.Type() == vb.Type() && va.Type().Comparable() {
+		return a == b
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// Broadcast sends a message to every attached session. The session
+// slice is copied under the lock; Write runs unlocked so a slow client
+// cannot stall Attach/Detach.
 func (s *Server) Broadcast(msg []byte) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	sessions := make([]Session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	s.mu.RUnlock()
+	for _, sess := range sessions {
 		if _, err := sess.Write(msg); err != nil {
 			slog.Warn("broadcast write failed", "id", sess.ID(), "err", err)
 		}

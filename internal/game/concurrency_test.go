@@ -639,6 +639,130 @@ func TestNarrHidesStoreReplacementWhileRefreshInFlight(t *testing.T) {
 	}
 }
 
+// --- Broadcast / session locking ---------------------------------------------
+
+func TestBroadcastBlockedWriterDoesNotBlockAttachDetach(t *testing.T) {
+	s := NewServer()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	slow := &testSession{
+		id: "slow",
+		writeFn: func(p []byte) (int, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return len(p), nil
+		},
+	}
+	s.Attach(slow)
+
+	bcastDone := make(chan struct{})
+	go func() {
+		s.Broadcast([]byte("hello"))
+		close(bcastDone)
+	}()
+	waitChan(t, "broadcast enters slow writer", 2*time.Second, entered)
+
+	opsDone := make(chan struct{})
+	go func() {
+		tmp := &testSession{id: "tmp"}
+		s.Attach(tmp)
+		s.Detach(tmp)
+		close(opsDone)
+	}()
+	waitChan(t, "Attach/Detach while broadcast blocked", 750*time.Millisecond, opsDone)
+
+	close(release)
+	waitChan(t, "broadcast completes", 2*time.Second, bcastDone)
+}
+
+func TestDetachKeepsNewerSessionWithSameID(t *testing.T) {
+	s := NewServer()
+	oldSess := &testSession{id: "dup"}
+	newSess := &testSession{id: "dup"}
+	s.Attach(oldSess)
+	s.Attach(newSess)
+	s.Detach(oldSess) // must not evict newSess
+	s.Broadcast([]byte("ping"))
+	if got := newSess.writeCount(); got != 1 {
+		t.Fatalf("newer session with same ID was evicted: writes=%d", got)
+	}
+	if got := oldSess.writeCount(); got != 0 {
+		t.Fatalf("detached stale session received broadcast: writes=%d", got)
+	}
+}
+
+// --- regenWorld / resize ------------------------------------------------------
+
+func TestResizeClearsInvalidFights(t *testing.T) {
+	s := NewServerWorld(WorldSpec{Name: "resize fights", Seed: 20260909, WW: WorldW, WH: WorldH})
+	s.DebugFlattenWorld()
+	s.Join("fp", "guest")
+	s.playersMu.Lock()
+	w := s.state
+	dead, _ := w.spawnEnemyAt("dead group", 1, 1, w.spawnX+1, w.spawnY)
+	dead.HP = 0
+	w.fights["fp"] = &Fight{EnemyID: dead.ID, Name: dead.Name, PlayerHP: 12, PlayerMaxHP: 12}
+	w.fights["missing"] = &Fight{EnemyID: 999999, Name: "ghost", PlayerHP: 12, PlayerMaxHP: 12}
+	w.fights["nil"] = nil
+	s.playersMu.Unlock()
+
+	res := lockTimeout(t, "Resize with invalid fights", func() Result {
+		return s.Resize("fp", WorldW+6, WorldH+2)
+	})
+	if res.World.W <= WorldW || res.World.H <= WorldH {
+		t.Fatalf("resize did not grow world: got %dx%d want larger than %dx%d",
+			res.World.W, res.World.H, WorldW, WorldH)
+	}
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	if len(s.state.fights) != 0 {
+		t.Fatalf("invalid fights survived resize: %+v", s.state.fights)
+	}
+}
+
+func TestConcurrentResizeAndReads(t *testing.T) {
+	s := NewServerWorld(WorldSpec{Name: "resize race", Seed: 20260909, WW: WorldW, WH: WorldH})
+	s.DebugFlattenWorld()
+	s.Join("fp", "guest")
+	s.ioTimeout = time.Second
+
+	start := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			g := g
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 8; i++ {
+					switch g % 3 {
+					case 0:
+						_ = s.Resize("fp", WorldW+4+g*4, WorldH+g*2)
+					case 1:
+						_ = s.WorldView("fp")
+						_ = s.Command("fp", "noop", 0)
+						_ = s.WorldSummary("fp")
+					default:
+						_, _ = s.PlaceObject(ObjectSpec{
+							Kind: storage.ObjectMerchant, Name: fmt.Sprintf("peddler %d-%d", g, i),
+						})
+						_ = s.Objects()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(done)
+	}()
+	close(start)
+	waitChan(t, "concurrent resize/read loop", 10*time.Second, done)
+}
+
 // --- concurrent mixed workload ------------------------------------------------
 
 func TestConcurrentGameOperationsNoDeadlockOrRace(t *testing.T) {
