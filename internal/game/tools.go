@@ -28,7 +28,9 @@ type WorldStore interface {
 
 // AttachWorldStore wires tool persistence: worldID is the persisted
 // worlds row the live world was loaded from (0 = seed-env flow, where
-// tool calls stay live-only).
+// tool calls stay live-only). The swap is guarded by playersMu; tool
+// verbs snapshot wstore/loaded while holding that lock and perform the
+// actual storage I/O after releasing it.
 func (s *Server) AttachWorldStore(store WorldStore, worldID int64) {
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
@@ -225,10 +227,60 @@ func (s *Server) PlaceObject(spec ObjectSpec) (ObjectSummary, error) {
 		return ObjectSummary{}, errors.New("both anchor coords required (or neither)")
 	}
 
-	s.playersMu.Lock()
-	defer s.playersMu.Unlock()
-	w := s.state
+	// Serialize authoring mutations across the unlock → I/O → relock
+	// window (toolMu before playersMu).
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
 
+	s.playersMu.Lock()
+	x, y, row, err := s.preparePlaceLocked(spec)
+	if err != nil {
+		s.playersMu.Unlock()
+		return ObjectSummary{}, err
+	}
+	store := s.wstore
+	if store == nil {
+		s.nextEphemeral-- // memory mode: still addressable (negative ids)
+		row.ID = s.nextEphemeral
+		s.commitPlacedLocked(row, spec.Kind, x, y)
+		summary := ObjectSummary{ID: row.ID, Kind: row.Kind, Name: row.Name, X: x, Y: y, Radius: row.Radius}
+		s.playersMu.Unlock()
+		slog.Info("object placed", "kind", row.Kind, "name", row.Name,
+			"at", fmt.Sprintf("%d,%d", x, y), "id", row.ID, "source", "tool")
+		return summary, nil
+	}
+	s.playersMu.Unlock()
+
+	// Persist OFF-LOCK with a bounded context; the live world is updated
+	// only after the store confirms the row.
+	ctx, cancel := s.ioContext()
+	err = store.UpsertObject(ctx, &row)
+	cancel()
+	if err != nil {
+		return ObjectSummary{}, fmt.Errorf("persistence rejected the placement: %w", err)
+	}
+
+	s.playersMu.Lock()
+	// Revalidate the anchor against the current terrain before applying;
+	// the world may have grown/reshaped while the store was busy.
+	if spec.Kind != storage.ObjectEdit {
+		w := s.state
+		if !w.walkableAt(x, y) {
+			x, y = project(w, row)
+		}
+	}
+	s.commitPlacedLocked(row, spec.Kind, x, y)
+	summary := ObjectSummary{ID: row.ID, Kind: row.Kind, Name: row.Name, X: x, Y: y, Radius: row.Radius}
+	s.playersMu.Unlock()
+	slog.Info("object placed", "kind", row.Kind, "name", row.Name,
+		"at", fmt.Sprintf("%d,%d", x, y), "id", row.ID, "source", "tool")
+	return summary, nil
+}
+
+// preparePlaceLocked resolves the placement's live anchor and shapes its
+// storage row. Assumes playersMu is held.
+func (s *Server) preparePlaceLocked(spec ObjectSpec) (int, int, storage.WorldObject, error) {
+	w := s.state
 	x, y := 0, 0
 	if spec.Kind == storage.ObjectEdit {
 		// edits carry their own tile deltas; the anchor is nominal
@@ -239,49 +291,41 @@ func (s *Server) PlaceObject(spec ObjectSpec) (ObjectSummary, error) {
 		// plane — but an anchor must sit AT or one chunk past the
 		// served rect (a galaxy-away point must not grow the plane)
 		if !w.absNearServed(*spec.X, *spec.Y) {
-			return ObjectSummary{}, errors.New("anchor tile outside the world")
+			return 0, 0, storage.WorldObject{}, errors.New("anchor tile outside the world")
 		}
 		s.absorbInto(*spec.X, *spec.Y, 0, 0)
 		if !w.walkableAt(*spec.X, *spec.Y) {
-			return ObjectSummary{}, errors.New("anchor tile is not walkable")
+			return 0, 0, storage.WorldObject{}, errors.New("anchor tile is not walkable")
 		}
 		// a hostile dot must never claim a town's DOOR: the enemy dot
 		// composites over the gate glyph (the door renders as an enemy
 		// while its tile data stays 町 — the walk still enters, but the
 		// map lies). Door-claiming placements are tool-time rejects.
 		if spec.Kind != storage.ObjectVillage && w.tileAt(*spec.X, *spec.Y) == tileGate && s.townAt(*spec.X, *spec.Y) != 0 {
-			return ObjectSummary{}, errors.New("the town door claims that tile — anchor elsewhere")
+			return 0, 0, storage.WorldObject{}, errors.New("the town door claims that tile — anchor elsewhere")
 		}
 		x, y = *spec.X, *spec.Y
 	}
-
 	row, err := toObjectRow(spec, s.worldID())
 	if err != nil {
-		return ObjectSummary{}, err
+		return 0, 0, storage.WorldObject{}, err
 	}
 	row.HomeX, row.HomeY = x, y // the row records where the dot really is
-	if s.wstore != nil {
-		if err := s.wstore.UpsertObject(context.Background(), &row); err != nil {
-			return ObjectSummary{}, fmt.Errorf("persistence rejected the placement: %w", err)
-		}
-	} else {
-		s.nextEphemeral-- // memory mode: still addressable (negative ids)
-		row.ID = s.nextEphemeral
-	}
+	return x, y, row, nil
+}
+
+// commitPlacedLocked appends a confirmed row and applies it to the live
+// world. Assumes playersMu is held.
+func (s *Server) commitPlacedLocked(row storage.WorldObject, kind string, x, y int) {
 	s.objects = append(s.objects, row)
 	// villages become towns the moment the row lands — and their
 	// doorway tile paints intrinsically (the 町 is the row's door mark,
 	// re-applied at every boot too)
-	if spec.Kind == storage.ObjectVillage {
+	if kind == storage.ObjectVillage {
 		s.registerTown(row)
 		s.paintGate(row)
 	}
 	s.applyObject(row, x, y)
-
-	summary := ObjectSummary{ID: row.ID, Kind: row.Kind, Name: row.Name, X: x, Y: y, Radius: row.Radius}
-	slog.Info("object placed", "kind", row.Kind, "name", row.Name,
-		"at", fmt.Sprintf("%d,%d", x, y), "id", row.ID, "source", "tool")
-	return summary, nil
 }
 
 // TerrainEdit is the edit_terrain verb: deltas land as a kind=edit row
@@ -303,19 +347,63 @@ func (s *Server) TerrainEdit(spec TerrainEditSpec) (ObjectSummary, error) {
 // then reflects it either through a record replay (persisted worlds)
 // or by a direct re-apply (memory mode).
 func (s *Server) UpdateObject(id int64, patch ObjectPatch) (ObjectSummary, error) {
-	s.playersMu.Lock()
-	defer s.playersMu.Unlock()
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
 
+	s.playersMu.Lock()
 	idx := s.indexOf(id)
 	if idx < 0 {
+		s.playersMu.Unlock()
 		return ObjectSummary{}, errors.New("no such authored object")
 	}
-	row := s.objects[idx]
-	oldRow := row
+	oldRow := s.objects[idx]
+	row, err := applyObjectPatch(oldRow, patch)
+	if err != nil {
+		s.playersMu.Unlock()
+		return ObjectSummary{}, err
+	}
+	store := s.wstore
+	if store == nil {
+		out := s.commitUpdatedLocked(row, oldRow)
+		s.playersMu.Unlock()
+		slog.Info("object updated", "kind", row.Kind, "name", row.Name, "id", row.ID, "source", "tool")
+		return out, nil
+	}
+	s.playersMu.Unlock()
+
+	// Persist OFF-LOCK with a bounded context.
+	ctx, cancel := s.ioContext()
+	err = store.UpsertObject(ctx, &row)
+	cancel()
+	if err != nil {
+		return ObjectSummary{}, fmt.Errorf("persistence rejected the edit: %w", err)
+	}
+
+	s.playersMu.Lock()
+	// Revalidate existence after I/O before mutating live state.
+	idx = s.indexOf(row.ID)
+	if idx < 0 {
+		s.playersMu.Unlock()
+		return ObjectSummary{}, errors.New("authored object vanished during update")
+	}
+	// Use the current state's old row for kind-transition bookkeeping
+	// (toolMu makes it identical to the snapshot; this guards against
+	// direct state edits too).
+	oldRow = s.objects[idx]
+	out := s.commitUpdatedLocked(row, oldRow)
+	s.playersMu.Unlock()
+	slog.Info("object updated", "kind", row.Kind, "name", row.Name, "id", row.ID, "source", "tool")
+	return out, nil
+}
+
+// applyObjectPatch validates and applies an UpdateObject patch to a row
+// copy without touching shared state.
+func applyObjectPatch(oldRow storage.WorldObject, patch ObjectPatch) (storage.WorldObject, error) {
+	row := oldRow
 	if patch.Name != nil {
 		clean, err := cleanObjectName(row.Kind, *patch.Name)
 		if err != nil {
-			return ObjectSummary{}, err
+			return storage.WorldObject{}, err
 		}
 		row.Name = clean
 	}
@@ -327,7 +415,7 @@ func (s *Server) UpdateObject(id int64, patch ObjectPatch) (ObjectSummary, error
 	}
 	if row.Kind == storage.ObjectEdit && patch.Tiles != nil {
 		if err := validateTerrainTiles(row.Tiles); err != nil {
-			return ObjectSummary{}, err
+			return storage.WorldObject{}, err
 		}
 	}
 	if patch.Data != nil {
@@ -338,16 +426,19 @@ func (s *Server) UpdateObject(id int64, patch ObjectPatch) (ObjectSummary, error
 			row.Payload = json.RawMessage(`{}`)
 		}
 		if err := validateVillageData(row.Name, row.Payload); err != nil {
-			return ObjectSummary{}, err
+			return storage.WorldObject{}, err
 		}
 	}
+	return row, nil
+}
 
-	if s.wstore != nil {
-		if err := s.wstore.UpsertObject(context.Background(), &row); err != nil {
-			return ObjectSummary{}, fmt.Errorf("persistence rejected the edit: %w", err)
-		}
+// commitUpdatedLocked applies a persisted/validated update to live
+// state. Assumes playersMu is held.
+func (s *Server) commitUpdatedLocked(row, oldRow storage.WorldObject) ObjectSummary {
+	idx := s.indexOf(row.ID)
+	if idx >= 0 {
+		s.objects[idx] = row
 	}
-	s.objects[idx] = row
 
 	// village edits reshape (or retire) their town; a warm TownState
 	// rebuilds lazily from the new row. Players inside are returned to
@@ -371,32 +462,62 @@ func (s *Server) UpdateObject(id int64, patch ObjectPatch) (ObjectSummary, error
 		x, y := project(s.state, row)
 		s.applyObject(row, x, y)
 	}
-	out := ObjectSummary{ID: row.ID, Kind: row.Kind, Name: row.Name,
+	s.dropInvalidFightsLocked()
+	return ObjectSummary{ID: row.ID, Kind: row.Kind, Name: row.Name,
 		X: row.HomeX, Y: row.HomeY, Radius: row.Radius}
-	slog.Info("object updated", "kind", row.Kind, "name", row.Name, "id", row.ID, "source", "tool")
-	return out, nil
 }
 
 // RemoveObject deletes one authored placement and drops its live form.
 // Despawn-style reconciliation: no double-free when re-run (a second
 // call reports not-found).
 func (s *Server) RemoveObject(id int64) error {
-	s.playersMu.Lock()
-	defer s.playersMu.Unlock()
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
 
+	s.playersMu.Lock()
 	idx := s.indexOf(id)
 	if idx < 0 {
+		s.playersMu.Unlock()
 		return errors.New("no such authored object")
 	}
 	row := s.objects[idx]
-	if s.wstore != nil {
-		if err := s.wstore.DeleteObject(context.Background(), id); err != nil &&
-			!errors.Is(err, storage.ErrNotFound) {
-			// an already-gone row is fine (another tool removed it);
-			// the live form still drops below — idempotent by design
-			return fmt.Errorf("persistence rejected the removal: %w", err)
-		}
+	store := s.wstore
+	if store == nil {
+		s.commitRemovedLocked(idx, row)
+		s.playersMu.Unlock()
+		slog.Info("object removed", "kind", row.Kind, "name", row.Name, "id", id,
+			"source", "tool")
+		return nil
 	}
+	s.playersMu.Unlock()
+
+	// Delete OFF-LOCK with a bounded context.
+	ctx, cancel := s.ioContext()
+	err := store.DeleteObject(ctx, id)
+	cancel()
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		// an already-gone row is fine (another tool removed it);
+		// the live form still drops below — idempotent by design
+		return fmt.Errorf("persistence rejected the removal: %w", err)
+	}
+
+	s.playersMu.Lock()
+	// Revalidate after I/O; if a concurrent path already dropped the
+	// live record the removal is already complete.
+	idx = s.indexOf(id)
+	if idx >= 0 {
+		row = s.objects[idx]
+		s.commitRemovedLocked(idx, row)
+	}
+	s.playersMu.Unlock()
+	slog.Info("object removed", "kind", row.Kind, "name", row.Name, "id", id,
+		"source", "tool")
+	return nil
+}
+
+// commitRemovedLocked removes the row from the live listing and drops
+// its live form. Assumes playersMu is held.
+func (s *Server) commitRemovedLocked(idx int, row storage.WorldObject) {
 	s.objects = append(s.objects[:idx], s.objects[idx+1:]...)
 	if row.Kind == storage.ObjectVillage {
 		delete(s.townRows, row.ID)
@@ -410,9 +531,7 @@ func (s *Server) RemoveObject(id int64) error {
 	} else {
 		s.dropLive(row.ID) // memory mode: no replay to lean on
 	}
-	slog.Info("object removed", "kind", row.Kind, "name", row.Name, "id", id,
-		"source", "tool")
-	return nil
+	s.dropInvalidFightsLocked()
 }
 
 // Objects readback: the authored placements (optionally by kind).

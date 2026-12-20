@@ -3,7 +3,9 @@ package game
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
@@ -117,43 +119,76 @@ func TestQuestKillTracksAndCompletes(t *testing.T) {
 }
 
 // fakeNarrStore: the docdb layer overrides the payload's lines.
-type fakeNarrStore struct{ docs map[string]string }
+type fakeNarrStore struct {
+	mu   sync.Mutex
+	docs map[string]string
+}
 
 func (f *fakeNarrStore) PutNarrDoc(_ context.Context, key string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
+	f.mu.Lock()
 	f.docs[key] = string(b)
+	f.mu.Unlock()
 	return nil
 }
 
 func (f *fakeNarrStore) NarrDocByKey(_ context.Context, key string, v any) error {
+	f.mu.Lock()
 	raw, ok := f.docs[key]
+	f.mu.Unlock()
 	if !ok {
 		return storage.ErrNotFound
 	}
 	return json.Unmarshal([]byte(raw), v)
 }
 
+// waitTalkLines waits for the async narration tip refresh to hydrate
+// the player's open talk (bounded so a regression fails, not hangs).
+func waitTalkLines(t *testing.T, s *Server, fp string, match func(*Talk) bool) *Talk {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.playersMu.Lock()
+		talk := s.talks[fp]
+		if talk != nil && match(talk) {
+			copied := *talk
+			s.playersMu.Unlock()
+			return &copied
+		}
+		s.playersMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatalf("talk %q never hydrated to expected narration", fp)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func TestTalkDocdbOverridesPayload(t *testing.T) {
 	s, _, tc := enterTalkTown(t)
 	narr := &fakeNarrStore{docs: map[string]string{}}
 	s.AttachNarrStore(narr)
-	s.AttachNarrStore(s.narr) // idempotent re-attach stays put
+	s.AttachNarrStore(narr) // idempotent re-attach stays put
 
 	_ = narr.PutNarrDoc(context.Background(),
 		narrKey(s.worldID(), 7, "Rosie"),
 		map[string]any{"lines": []map[string]any{
 			{"text": "narr display pattern: the harness wrote this"},
 		}})
+	s.playersMu.Lock()
 	for i := range tc.Dots {
 		if tc.Dots[i].Name == "Rosie" {
 			s.openTalk(s.players["fp"], tc, i)
 			break
 		}
 	}
-	talk := s.talks["fp"]
+	s.playersMu.Unlock()
+	talk := waitTalkLines(t, s, "fp", func(talk *Talk) bool {
+		return len(talk.Lines) == 1 &&
+			talk.Lines[0].Text == "narr display pattern: the harness wrote this"
+	})
 	if talk == nil || len(talk.Lines) != 1 ||
 		talk.Lines[0].Text != "narr display pattern: the harness wrote this" {
 		t.Fatalf("docdb narration must win: %+v", talk)

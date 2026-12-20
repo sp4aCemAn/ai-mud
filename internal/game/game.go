@@ -18,6 +18,12 @@ import (
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
 
+// defaultIOTimeout bounds storage I/O performed on request paths when the
+// Server has no explicit ioTimeout configured. Storage calls never run
+// under playersMu; a bounded context keeps a slow/unreachable store from
+// pinning a tool verb or narration refresh forever.
+const defaultIOTimeout = 3 * time.Second
+
 // Session is the write-end of a connected player (SSH, web, etc).
 type Session interface {
 	ID() string
@@ -40,6 +46,16 @@ type Server struct {
 	// players are keyed by fingerprint (the identity for now).
 	playersMu sync.Mutex
 	players   map[string]*Player
+
+	// toolMu serializes mutating authoring verbs across their
+	// snapshot → unlock → storage I/O → relock/revalidate windows so
+	// concurrent tools cannot lost-update each other. Lock order is
+	// always toolMu BEFORE playersMu; never acquire toolMu while
+	// holding playersMu.
+	toolMu sync.Mutex
+	// ioTimeout optionally overrides defaultIOTimeout (set before serving;
+	// tests use a short value). Zero means defaultIOTimeout.
+	ioTimeout time.Duration
 
 	// loaded is the persisted-world spec (nil = classic seed-env flow).
 	loaded *WorldSpec
@@ -65,8 +81,18 @@ type Server struct {
 	talks map[string]*Talk
 
 	// narr: the narration commit store (slice 5: relational revisions;
-	// nil = payload + canned only)
+	// nil = payload + canned only). Guarded by playersMu.
 	narr NarrStore
+	// narrCache/narrLoading/narrWaiters/narrGen coordinate asynchronous
+	// narration tip reads and seed commits so storage I/O never runs
+	// under playersMu. All are guarded by playersMu.
+	narrCache   map[string][]TalkLine
+	narrLoading map[string]bool
+	narrWaiters map[string][]narrWaiter
+	narrGen     uint64
+	// narrWriteMu serializes seed check+commit off-lock. Never held
+	// together with playersMu.
+	narrWriteMu sync.Mutex
 
 	// stays: per-fingerprint sleep sequences (slice 4)
 	stays map[string]*Stay
@@ -130,6 +156,32 @@ func (s *Server) regenWorld(pw, ph int) {
 	}
 	s.gmNote("world", "the world grew")
 	slog.Info("world grew", "size", fmt.Sprintf("%dx%d", w.ww, w.wh))
+}
+
+// dropInvalidFightsLocked clears open fights whose enemy vanished or is
+// dead (nil records too). Assumes playersMu is held.
+func (s *Server) dropInvalidFightsLocked() {
+	if s.state == nil || s.state.fights == nil {
+		return
+	}
+	for fp, f := range s.state.fights {
+		if f == nil {
+			delete(s.state.fights, fp)
+			continue
+		}
+		if e := s.state.enemies[f.EnemyID]; e == nil || e.HP <= 0 {
+			delete(s.state.fights, fp)
+		}
+	}
+}
+
+// ioContext returns a bounded context for storage I/O on request paths.
+func (s *Server) ioContext() (context.Context, context.CancelFunc) {
+	timeout := s.ioTimeout
+	if timeout <= 0 {
+		timeout = defaultIOTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 func max(a, b int) int {

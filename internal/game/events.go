@@ -1,7 +1,6 @@
 package game
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,16 +52,20 @@ func (s SpawnEnemyGroupSpec) valid(w *worldState) error {
 // Anchor (X, Y) is honored when in-bounds and walkable, otherwise the
 // group lands on a random region spot. Returns the created group.
 func (s *Server) SpawnEnemyGroup(spec SpawnEnemyGroupSpec) (Enemy, error) {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
 	s.playersMu.Lock()
-	defer s.playersMu.Unlock()
 	w := s.state
 	if err := spec.valid(w); err != nil {
+		s.playersMu.Unlock()
 		return Enemy{}, err
 	}
 	// valid() already checked the name; normalize whitespace so the live
 	// dot and persisted row carry the same canonical display name.
 	cleanName, err := sanitizeDisplayName(spec.Name, displayNameMaxRunes)
 	if err != nil {
+		s.playersMu.Unlock()
 		return Enemy{}, err
 	}
 	spec.Name = cleanName
@@ -70,55 +73,82 @@ func (s *Server) SpawnEnemyGroup(spec SpawnEnemyGroupSpec) (Enemy, error) {
 	if spec.X == nil || spec.Y == nil {
 		x, y = w.randomSpot()
 	} else if !w.walkableAt(*spec.X, *spec.Y) {
+		s.playersMu.Unlock()
 		return Enemy{}, errors.New("anchor tile is not walkable")
 	} else {
 		x, y = *spec.X, *spec.Y
 	}
 	e, ok := w.spawnEnemyAt(spec.Name, spec.Count, spec.Level, x, y)
 	if !ok {
+		s.playersMu.Unlock()
 		return Enemy{}, errors.New("no free tile near the anchor")
 	}
 	s.bumpSettled(x, y) // the frontier ledger counts every landed group
 	// tool spawns land in world_objects too, so resize/restart replays
 	// keep them (persistence failure is soft: the group stays live)
-	if s.wstore != nil {
+	store := s.wstore
+	var row storage.WorldObject
+	persist := false
+	if store != nil {
 		data, _ := json.Marshal(map[string]int{"count": spec.Count, "level": spec.Level})
-		row := storage.WorldObject{
+		row = storage.WorldObject{
 			WorldID: s.worldID(), Kind: storage.ObjectEnemyGroup,
 			Name: spec.Name, HomeX: x, HomeY: y, Payload: data,
 		}
-		if err := s.wstore.UpsertObject(context.Background(), &row); err != nil {
-			slog.Warn("enemy group persisted live-only", "err", err)
-		} else {
+		persist = true
+	}
+	s.playersMu.Unlock()
+
+	// Persist OFF-LOCK with a bounded context; the live group was
+	// already placed and persists live-only on storage failure.
+	var persistErr error
+	if persist {
+		ctx, cancel := s.ioContext()
+		persistErr = store.UpsertObject(ctx, &row)
+		cancel()
+	}
+
+	s.playersMu.Lock()
+	if persist && persistErr == nil {
+		if cur, live := w.enemies[e.ID]; live && cur == e {
 			e.ObjID = row.ID
-			s.objects = append(s.objects, row)
 		}
+		s.objects = append(s.objects, row)
 	}
 	w.changed()
-	slog.Info("enemy group spawned", "name", e.Name, "at", fmt.Sprintf("%d,%d", e.X, e.Y), "source", "tool")
-	return *e, nil
+	out := *e
+	if cur, live := w.enemies[e.ID]; live && cur != nil {
+		out = *cur
+	}
+	s.playersMu.Unlock()
+	if persist && persistErr != nil {
+		slog.Warn("enemy group persisted live-only", "err", persistErr)
+	}
+	slog.Info("enemy group spawned", "name", out.Name, "at", fmt.Sprintf("%d,%d", out.X, out.Y), "source", "tool")
+	return out, nil
 }
 
 // DespawnEnemy removes one enemy group by id. Used by tools and
 // (later) by persistence to reconcile authored content.
 func (s *Server) DespawnEnemy(id int) bool {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
 	s.playersMu.Lock()
-	defer s.playersMu.Unlock()
 	w := s.state
 	e, ok := w.enemies[id]
 	if !ok || e == nil {
+		s.playersMu.Unlock()
 		return false
 	}
 	name := e.Name
 	objID := e.ObjID
+	store := s.wstore
 	delete(w.enemies, id)
 	s.clearFightsForEnemyLocked(id)
 	// the authored row drops with the live group (one authoritative
 	// removal — a replay will not resurrect it)
-	if objID != 0 && s.wstore != nil {
-		if err := s.wstore.DeleteObject(context.Background(), objID); err != nil {
-			slog.Warn("enemy row delete failed", "id", objID, "err", err)
-		}
+	if objID != 0 {
 		for i, o := range s.objects {
 			if o.ID == objID {
 				s.objects = append(s.objects[:i], s.objects[i+1:]...)
@@ -127,6 +157,19 @@ func (s *Server) DespawnEnemy(id int) bool {
 		}
 	}
 	w.changed()
+	s.playersMu.Unlock()
+
+	// Persistence failure is soft: the live group is already gone and
+	// the removal is reconciled by replay. Delete OFF-LOCK with a
+	// bounded context.
+	if objID != 0 && store != nil {
+		ctx, cancel := s.ioContext()
+		err := store.DeleteObject(ctx, objID)
+		cancel()
+		if err != nil {
+			slog.Warn("enemy row delete failed", "id", objID, "err", err)
+		}
+	}
 	slog.Info("enemy group despawned", "id", id, "name", name, "source", "tool")
 	return true
 }
