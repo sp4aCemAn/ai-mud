@@ -2,6 +2,7 @@ package ui
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sp4aceman/ai-mud/internal/auth"
+	"github.com/sp4aceman/ai-mud/internal/game"
+	"github.com/sp4aceman/ai-mud/internal/storage"
 )
 
 // namePattern: starts with a letter, 3–16 chars of letters/digits.
@@ -68,15 +71,22 @@ func (w charWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c":
 			return w, tea.Quit
 		case "esc":
-			if w.step == stepName {
+			switch w.step {
+			case stepName:
 				return w, gotoScreen(ScreenLanding)
+			case stepReveal:
+				// confirm is the last editable step: the account
+				// already exists, so Esc keeps it and returns to
+				// landing with a prompt to re-verify/set a password
+				return w.skipReveal()
+			default:
+				w.step--
+				w.errMsg = ""
+				if w.step == stepName {
+					w.input.Focus()
+				}
+				return w, nil
 			}
-			w.step--
-			w.errMsg = ""
-			if w.step == stepName {
-				w.input.Focus()
-			}
-			return w, nil
 		}
 
 		switch w.step {
@@ -137,26 +147,63 @@ func (w charWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return w, nil
 }
 
-// commit: anonymous sessions must mint a named account and reveal its
-// one-time password (the password is their only credential). Keyed
-// sessions — fresh or not — are already verified by the handshake, so
-// they walk straight into the world; a password stays optional, set
-// later with [v] in the game.
+// commit: anonymous sessions mint a named account and reveal its
+// generated password (their only credential). Keyed sessions persist
+// the chosen name by renaming the handshake account; fresh keyed
+// accounts still surface the handshake's one-time fallback password
+// once, while existing keyed accounts go straight into the world.
+//
+// Class persistence is a known gap: storage.Account.Body is not
+// writable through the current auth API (WP-10 follow-up needed).
 func (w charWizard) commit() (tea.Model, tea.Cmd) {
 	if w.accts == nil {
 		// invariant: the router injects accounts; stubbed tests move on
-		return w, gotoScreen(ScreenGame)
+		id := w.id
+		id.User.ID, id.User.Name = w.name, w.name
+		return w, swapIdentity(id, ScreenGame)
 	}
 
 	if w.id.Fingerprint != "" {
-		return w, swapIdentity(w.id, ScreenGame)
+		oldName := w.id.User.Name
+		if oldName != w.name {
+			err := w.accts.RenameAccount(oldName, w.name)
+			switch {
+			case err == nil, errors.Is(err, storage.ErrNotFound):
+				// ErrNotFound = synthetic/unbacked identity (tests):
+				// keep the chosen name in session state only
+				w.id.User.ID, w.id.User.Name = w.name, w.name
+			case errors.Is(err, storage.ErrConflict):
+				w.errMsg = "that name is already taken — pick another"
+				w.step = stepName
+				w.input.Focus()
+				return w, nil
+			default:
+				w.errMsg = "could not save that name — try again"
+				w.step = stepName
+				w.input.Focus()
+				return w, nil
+			}
+		}
+		if w.id.NewPassword != "" {
+			w.reveal = w.id.NewPassword
+			w.step = stepReveal
+			return w, nil
+		}
+		id := w.id
+		id.NewPassword = ""
+		id.AccountFresh = false
+		return w, swapIdentity(id, ScreenGame)
 	}
 
 	_, generated, err := w.accts.CreateNamed(w.name)
 	if err != nil {
-		w.errMsg = "that name is already taken — pick another"
-		w.step = stepName
-		w.input.Focus()
+		if errors.Is(err, storage.ErrConflict) {
+			w.errMsg = "that name is already taken — pick another"
+			w.step = stepName
+			w.input.Focus()
+		} else {
+			w.errMsg = "could not create that account — try again"
+		}
 		return w, nil
 	}
 	w.reveal = generated
@@ -164,29 +211,54 @@ func (w charWizard) commit() (tea.Model, tea.Cmd) {
 	return w, nil
 }
 
+// skipReveal keeps the already-created account but clears the one-time
+// password from session state and returns to landing with a prompt to
+// re-verify/set a password. It never returns to the confirm step.
+func (w charWizard) skipReveal() (tea.Model, tea.Cmd) {
+	name := w.name
+	if name == "" {
+		name = w.id.User.Name
+	}
+	var id auth.Identity
+	if w.accts != nil {
+		if acc, err := w.accts.Account(name); err == nil {
+			id = w.accts.IdentityForAccount(acc)
+		}
+	}
+	if id.User.Name == "" {
+		id = w.id
+		id.User.ID, id.User.Name = name, name
+	}
+	id.Fingerprint = w.id.Fingerprint
+	id.NewPassword = ""
+	id.AccountFresh = false
+	notice := fmt.Sprintf("account %q is saved — join and open verify [v] to set or copy your password.", name)
+	return w, swapIdentityNotice(id, ScreenLanding, notice)
+}
+
 // enterWorld acks the revealed password (seen = kept) and lands in
 // the world under an upgraded identity.
 func (w charWizard) enterWorld() (tea.Model, tea.Cmd) {
-	var id auth.Identity
-	if w.id.AccountFresh {
-		id = w.id
-		id.Verified = true
-		id.NewPassword = ""
-		id.AccountFresh = false
-		if err := w.accts.AckPassword(w.id.User.Name); err != nil {
-			// don't block gameplay on the ack
-		}
-	} else {
-		if err := w.accts.AckPassword(w.name); err != nil {
-			// ack failure shouldn't strand the player on the reveal
-		}
-		acc, err := w.accts.Account(w.name) // fetch AFTER the ack: the ack sets PasswordAcked
-		if err != nil {
-			return w, gotoScreen(ScreenGame) // fallback: play anyway
-		}
-		id = w.accts.IdentityForAccount(acc)
-		id.AccountFresh = false
+	name := w.name
+	if name == "" {
+		name = w.id.User.Name
 	}
+	if w.accts != nil {
+		// ack failure shouldn't strand the player on the reveal
+		_ = w.accts.AckPassword(name)
+		if acc, err := w.accts.Account(name); err == nil {
+			id := w.accts.IdentityForAccount(acc)
+			id.Fingerprint = w.id.Fingerprint
+			id.NewPassword = ""
+			id.AccountFresh = false
+			return w, swapIdentity(id, ScreenGame)
+		}
+	}
+	id := w.id
+	id.User.ID, id.User.Name = name, name
+	id.Verified = true
+	id.NewPassword = ""
+	id.AccountFresh = false
 	id.Fingerprint = w.id.Fingerprint
 	return w, swapIdentity(id, ScreenGame)
 }
@@ -218,17 +290,22 @@ func (w charWizard) View() string {
 
 	case stepConfirm:
 		fmt.Fprintf(&b, "create a new character — step 3/3\n\n")
-		fmt.Fprintf(&b, "  name:  %s\n", w.name)
+		fmt.Fprintf(&b, "  name:  %s\n", game.SanitizeText(w.name))
 		fmt.Fprintf(&b, "  class: %s\n\n", classes[w.classIx])
 		b.WriteString("create this character?\n\n")
 		b.WriteString("y create · n start over · esc edit class")
 
 	case stepReveal:
 		b.WriteString("one-time password\n\n")
-		b.WriteString("this password logs your body in from any")
-		b.WriteString(" machine — this is the ONLY time it's shown.\n\n")
-		fmt.Fprintf(&b, "  %s\n\n", w.reveal)
-		b.WriteString("[c]opy to clipboard · enter marks it kept")
+		if w.id.Fingerprint != "" {
+			b.WriteString("your SSH key signs you in; this fallback password lets you")
+			b.WriteString(" log in from another machine. It is shown only once.\n\n")
+		} else {
+			b.WriteString("this password lets you log in from any machine —")
+			b.WriteString(" it is shown only once.\n\n")
+		}
+		fmt.Fprintf(&b, "  %s\n\n", game.SanitizeText(w.reveal))
+		b.WriteString("[c]opy to clipboard · enter marks it kept · esc skip (account kept)")
 	}
 
 	return frame(w.width, w.height, b.String())

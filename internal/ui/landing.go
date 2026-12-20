@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sp4aceman/ai-mud/internal/auth"
+	"github.com/sp4aceman/ai-mud/internal/game"
 )
 
 // logo is the landing screen title. ASCII art is required (per design).
@@ -52,12 +53,26 @@ type landingOption struct {
 	id    ScreenID
 }
 
+// isGuestIdentity is a temporary local stand-in for auth.Identity.IsGuest
+// (WP-10 adds the explicit flag). It must not treat a keyed account that
+// happens to be named "guest" as the anonymous guest session: a guest has
+// no SSH fingerprint and none of the account lifecycle flags.
+// Follow-up for WP-10: replace this with id.IsGuest() and delete the
+// name/fingerprint heuristic.
+func isGuestIdentity(id auth.Identity) bool {
+	if id.Fingerprint != "" || id.Verified || id.AccountFresh || id.NewPassword != "" {
+		return false
+	}
+	return id.User.Name == "guest"
+}
+
 // landingOptions adapts to the session state: a guest gets the plain
 // menu; a real account swaps "Join World" for "Play as <name>".
 func landingOptions(id auth.Identity) []landingOption {
-	if id.User.Name != "guest" {
+	if !isGuestIdentity(id) {
+		name := game.SanitizeText(id.User.Name)
 		return []landingOption{
-			{key: "1", label: "Play as " + id.User.Name, id: ScreenAuth},
+			{key: "1", label: "Play as " + name, id: ScreenAuth},
 			{key: "2", label: "New Character", id: ScreenNewChar},
 			{key: "3", label: "Switch account", id: ScreenLogin},
 		}
@@ -73,6 +88,7 @@ func landingOptions(id auth.Identity) []landingOption {
 type Landing struct {
 	id     auth.Identity
 	accts  *auth.Accounts
+	notice string // one-shot status line (e.g. reveal skipped)
 	width  int
 	height int
 	cursor int
@@ -122,9 +138,14 @@ func (l Landing) View() string {
 	b.WriteString(logo)
 	b.WriteString("\n\n")
 
-	fmt.Fprintf(&b, "connected as %s\n", l.id.User.Name)
+	fmt.Fprintf(&b, "connected as %s\n", game.SanitizeText(l.id.User.Name))
 	if l.id.Fingerprint == "" {
 		b.WriteString("(anonymous — no SSH key presented)\n")
+	}
+	if l.notice != "" {
+		fmt.Fprintf(&b, "\n%s\n", game.SanitizeText(l.notice))
+	} else if !isGuestIdentity(l.id) && !l.id.Verified {
+		b.WriteString("\naccount is unverified — join and open [v]erify to set or copy a password\n")
 	}
 
 	b.WriteString("\n")

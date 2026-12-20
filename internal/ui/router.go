@@ -37,12 +37,17 @@ func gotoScreen(id ScreenID) tea.Cmd {
 // verification) and lands on a screen in one move — screens can't
 // reach into the router directly.
 type identitySwapMsg struct {
-	id   auth.Identity
-	next ScreenID
+	id     auth.Identity
+	next   ScreenID
+	notice string // optional landing notice (e.g. reveal skipped)
 }
 
 func swapIdentity(id auth.Identity, next ScreenID) tea.Cmd {
 	return func() tea.Msg { return identitySwapMsg{id: id, next: next} }
+}
+
+func swapIdentityNotice(id auth.Identity, next ScreenID, notice string) tea.Cmd {
+	return func() tea.Msg { return identitySwapMsg{id: id, next: next, notice: notice} }
 }
 
 // Router is the top-level model for one SSH session.
@@ -53,12 +58,14 @@ type Router struct {
 	screen   tea.Model
 	width    int
 	height   int
+	notice   string
 
 	initCmd tea.Cmd
 }
 
 func NewRouter(id auth.Identity, pc game.PlayerView) Router {
-	return Router{identity: id, accts: auth.NewAccounts(nil), pc: pc, screen: newLanding(id, auth.NewAccounts(nil))}
+	accts := auth.NewAccounts(nil)
+	return Router{identity: id, accts: accts, pc: pc, screen: newLanding(id, accts)}
 }
 
 // NewRouterDirectGame skips landing/auth — straight into the world
@@ -68,7 +75,7 @@ func NewRouterDirectGame(id auth.Identity, pc game.PlayerView, accts *auth.Accou
 		accts = auth.NewAccounts(nil)
 	}
 	r := Router{identity: id, accts: accts, pc: pc}
-	sc, scInit := r.screenFor(ScreenLanding)
+	sc, scInit := r.screenFor(ScreenGame)
 	r.screen = sc
 	r.initCmd = scInit
 	return r
@@ -93,6 +100,7 @@ func (r Router) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// The new screen's Init must run: that's where cmds like the
 	// spinner's first tick / text cursor blink get scheduled.
 	if got, ok := msg.(GotoMsg); ok {
+		r.notice = ""
 		sc, scInit := r.screenFor(got.ID)
 		r.screen = sc
 		return r, scInit
@@ -101,6 +109,7 @@ func (r Router) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// identity swaps re-issue the current screen with upgraded state
 	if got, ok := msg.(identitySwapMsg); ok {
 		r.identity = got.id
+		r.notice = got.notice
 		sc, scInit := r.screenFor(got.next)
 		r.screen = sc
 		return r, scInit
@@ -139,7 +148,9 @@ func (r Router) screenFor(id ScreenID) (tea.Model, tea.Cmd) {
 	var m tea.Model
 	switch id {
 	case ScreenLanding:
-		m = newLanding(r.identity, r.accts)
+		l := newLanding(r.identity, r.accts)
+		l.notice = r.notice
+		m = l
 	case ScreenAuth:
 		m = newAuthScreen(r.identity)
 	case ScreenLogin:
@@ -147,7 +158,7 @@ func (r Router) screenFor(id ScreenID) (tea.Model, tea.Cmd) {
 	case ScreenNewChar:
 		m = newCharWizard(r.identity, r.accts)
 	case ScreenGame:
-		m = newGameScreen(r.identity, r.pc)
+		m = newGameScreen(r.identity, r.pc, r.accts)
 	case ScreenUnimplemented:
 		m = newUnimplemented()
 	default:
