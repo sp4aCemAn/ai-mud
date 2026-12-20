@@ -43,39 +43,45 @@ via compose `--env-file`.
 Smoke environment semantics (current tree):
 
 - `tests/smokes` standalone (no `GAME_SMOKE_URL`): spins an in-process
-  game + HTTP server on a loopback port with memory state and a fixed
-  test bearer token; no server or database needed.
-- Live-contract mode: `GAME_SMOKE_LIVE_ONLY=1 GAME_SMOKE_URL=http://127.0.0.1:8081`
-  targets the deployed server. The live client sends
-  `Authorization: Bearer $AIMUD_ADMIN_TOKEN`; export `AIMUD_ADMIN_TOKEN`
-  to match the server's configured token, since `/api/*` fails closed
-  without it. Current `smoketest.New` skips when `GAME_SMOKE_URL` is
-  unset (even with `GAME_SMOKE_LIVE_ONLY=1`) or when the URL is
-  unreachable; `LIVE_ONLY` forbids the standalone fallback, not skip.
+  game + HTTP server on a loopback port with memory state, the pinned
+  seed `20260909`, and a fixed test bearer token; no server or database
+  needed.
+- Live-contract mode: `GAME_SMOKE_URL=http://127.0.0.1:8081` targets the
+  deployed server and requires `AIMUD_ADMIN_TOKEN` to match the server's
+  configured token (sent as `Authorization: Bearer ...`; `/api/*` fails
+  closed without it). Live mode fails loudly (`t.Fatal`, never skips) if
+  the URL is unreachable, the token is missing, or
+  `GAME_SMOKE_LIVE_ONLY=1` is set without a URL; the server's `/healthz`
+  is pinged with a bounded retry first.
 - Expect smokes (`tests/smoke/*.exp`) need a running SSH server on
-  `127.0.0.1:2525` (the compose stack); they are not Go tests.
+  `127.0.0.1:2525` (the compose stack); they are not Go tests. They use
+  prompt anchors (no sleeps), unique names, and require the clean SSH
+  close marker + zero exit status before `eof` (no false-pass on a bare
+  `eof` or timeout).
 
 ## CI workflows: `.github/workflows/`
 
 | File | Trigger | Purpose |
 |---|---|---|
-| `linter.yaml` | push/PR to main | golangci-lint action `v2.13.1` (matches the repo's Go 1.25 target; actions pinned to commit SHAs). |
-| `ci.yml` | every push/PR, manual | `unit` job: build, vet, `go test ./... -count=1`. `storage-integration` job: real `postgres:17-alpine` service containers for relational (host 5432) and docdb (host 5433), sets `STORAGE_INTEGRATION=1` + DSNs, runs the storage package. |
-| `smoke.yml` | push to main, nightly, manual | builds + boots the compose stack (`up -d --build`), waits for `/healthz`, runs `go test ./tests/smokes -count=1` in deployed-contract mode (`GAME_SMOKE_URL`, `GAME_SMOKE_LIVE_ONLY=1`), uploads `/api/world` snapshot + gamemaster logs on failure. |
-| `smoke-expect.yml` | push to main, manual | installs `expect`, boots compose, waits for SSH `2525`, runs `ui_smoke.exp` and `auth_smoke.exp` (retry-once for the spawn-tile race), captures gamemaster logs. |
-| `harness-mock.yml` | every push/PR, manual | service Postgres/docdb, boots the real server against `tests/harness_mock` (fixed OpenAI-compatible mock LLM), waits for `/healthz`, runs the live-contract smoke suite, uploads server/mock logs on failure. |
-| `nightly.yml` | cron 04:00, manual | `race` job (`go test -race ./... -count=1` with storage integration), `govulncheck`, and `fresh-world-replay`: SQL-insert a world + object, restart gamemaster, assert `/api/world` replays dims/content. |
+| `linter.yaml` | push/PR to main | golangci-lint action `v2.13.1` (matches the repo's Go 1.25 target; actions pinned to commit SHAs, read-only permissions). |
+| `ci.yml` | every push/PR, manual | `unit` job: gofmt check, build, vet, `go test ./... -count=1`; `race` job: full-tree `go test -race ./... -count=1`; `storage-integration` job calls the reusable `_storage-tests.yml` with `go test ./internal/storage -count=1`; `secret-scan` job rejects tracked forbidden secret/scratch paths (allowing `.env.example`) and secret-pattern hits. |
+| `_storage-tests.yml` | reusable `workflow_call` | Pinned `postgres:17-alpine` service containers for relational (host 5432) and docdb (host 5433); sets `STORAGE_INTEGRATION=1` and DSNs; runs the input `test-command` against real databases. |
+| `smoke.yml` | push to main, nightly, manual | Creates an ephemeral `.env` (secrets or generated/masked `AIMUD_ADMIN_TOKEN`), builds + boots the compose stack (`up -d --build`), waits for `/healthz`, runs `go test ./tests/smokes -count=1` in live-contract mode (`GAME_SMOKE_URL`, `GAME_SMOKE_LIVE_ONLY=1`, token via `GITHUB_ENV`), removes the ephemeral env, and uploads `/api/world` snapshot + gamemaster logs on failure. |
+| `smoke-expect.yml` | push to main, manual | Installs `expect`, creates an ephemeral `.env`, boots compose, waits for `/healthz` and SSH `2525`, runs `ui_smoke.exp` and `auth_smoke.exp` once each (no retry-once; scripts are prompt-anchored and fail loud), removes the ephemeral env, and uploads transcripts/gamemaster logs on failure. |
+| `harness-mock.yml` | every push/PR, manual | Pinned Postgres/docdb services, ephemeral admin token, boots the real server against `tests/harness_mock` (fixed OpenAI-compatible mock LLM), waits for `/healthz`, runs the live-contract smoke suite, and uploads server/mock logs on failure. |
+| `nightly.yml` | cron 04:00, manual | `race` job via the reusable `_storage-tests.yml` (full-tree `go test -race ./... -count=1` with storage integration), `govulncheck` (Go 1.25.0), and `fresh-world-replay`: ephemeral compose env, SQL-insert a world + object, restart gamemaster, assert `/api/world` replays dims/content, upload logs on failure. |
 
 Supply-chain: `uses:` pins are commit SHAs with release tags in comments;
-`.github/dependabot.yml` bumps actions (weekly), gomod (weekly), and the
-Docker image in `build/gamemaster` (monthly).
+workflows use read-only permissions, `persist-credentials: false`, concurrency
+groups, and timeouts. `.github/dependabot.yml` groups weekly actions and gomod
+updates and runs monthly Docker updates for `build/gamemaster`.
 
 ## End-to-end: `tests/smoke/`
 
 | Script | What it drives |
 |---|---|
-| `ui_smoke.exp` | Two SSH paths against `127.0.0.1:2525`: Join World → auth screen → GameScreen (stats visible), then relative movement (waits out resize/regen, captures settled spawn coords, asserts `j` moves one tile), pack open (`i`) shows placeholder content and closes (`esc`); and the New Character wizard (invalid-name rejection, valid name, class selection, confirm, one-time-password reveal). Terminal pinned to rows 30 / columns 100. |
-| `auth_smoke.exp` | Four auth paths: (1) anonymous wizard → account mint → 25-char one-time-password reveal captured from the reveal pane → world entry; (2) quit → log back in with name + captured password; (3) real SSH key connect → auto-mint → `Play as` recall; (4) password login from a keyed device pulls the fingerprint binding to the named account, and the next keyed connect recalls that account. Mints its throwaway key at `/tmp/ai_mud_smoke_key` if missing. |
+| `ui_smoke.exp` | Two SSH paths against `127.0.0.1:2525` using prompt anchors (no sleeps): guest gate → Join World → auth screen → GameScreen (stats visible), relative movement (captures settled spawn coords, asserts `j` moves one adjacent tile), pack open (`i`) shows placeholder content and closes (`esc`); and the New Character wizard (invalid-name rejection, valid unique name, class selection, confirm, one-time-password reveal, Enter acks and enters world). Requires the clean SSH close marker + zero status before `eof`. Terminal pinned to rows 30 / columns 100. |
+| `auth_smoke.exp` | Four auth paths using prompt anchors and clean-close checks (no sleeps): (1) anonymous guest wizard → account mint → 25-char one-time-password reveal captured from the reveal pane → world entry; (2) guest gate → log back in with name + captured password; (3) real SSH key connect → auto-mint → `Play as` recall; (4) password login from a keyed device pulls the fingerprint binding to the named account, and the next keyed connect recalls that account. Mints its throwaway key at `/tmp/ai_mud_smoke_key` if missing. |
 
 Run them against a live stack:
 
@@ -84,9 +90,9 @@ Run them against a live stack:
 
 Helpers the smokes rely on:
 
-- Keyless connects pass through one keyboard-interactive prompt ("press
-  enter to continue") and a "user name" prompt before the landing; both
-  scripts handle the guest gate.
+- Keyless connects pass through the keyboard-interactive guest gate
+  ("press enter to continue" instruction and "user name" prompt before the
+  landing); both scripts answer it explicitly.
 - Rebuild with a real materialization when the image changed:
   `docker compose --env-file .env -f build/compose.yaml up -d --build gamemaster`
   from the repo root (or `--env-file ../.env` from `build/`). Compose
@@ -94,17 +100,17 @@ Helpers the smokes rely on:
   `AIMUD_ADMIN_TOKEN`; `compose start` silently reuses the old image.
 - Expect patterns must use `[a-zA-Z0-9-]+`: account names can start with
   a capital (e.g. `Kil…`), and Tcl's `[a-z0-9-]` will not match it.
-- Spacing the two smokes (~40s+) or restarting the container avoids the
-  known flake where a previous guest still holds the spawn tile during
-  the <30s reap window.
+- The expect scripts use unique account names and anchored prompts; if a
+  previous run's guest is still within the <30s reap window, restart the
+  stack or wait briefly before rerunning rather than relying on retries.
 
 ## Stored API-level smokes: `tests/smokes/` + `tests/smoketest/`
 
 | File | What it drives |
 |---|---|
-| `tests/smokes/suite_test.go` | `TestSmokeSuite` — registered scenarios against the HTTP tool surface (`/api/world/*`): world summary/health sanity, spawn readback (`spawn_group_reflcts_world` registry spelling), announce, despawn, persisted-world version readback; authored placements: object place readback, terrain glyph patch + bad-payload 400, PATCH update readback, DELETE remove + idempotent 404; slice 5: `town_store_authored_counter` (author village row with items/wares, read back, remove own row), `town_store_namespace_rejected` (unprefixed local item → 400), `door_tile_rejects_hostile_anchor` (hostile group on a village door → 400, self-sufficient village row cleanup). |
-| `tests/smokes/helpers.go` | Readback/spawn/place helpers shared by scenarios (`worldEnemies`, `spawnRef`, `worldObjects`, `placeObject`, generic id formatting). |
-| `tests/smoketest/env.go` | `Env` client: live deployed server when `GAME_SMOKE_URL` is set, otherwise an in-process standalone game + httpapi stack with memory state and fixed test token; `GAME_SMOKE_LIVE_ONLY=1` disables the standalone path (see gate semantics above). Sends `AIMUD_ADMIN_TOKEN` as bearer auth in live mode, waits for `/healthz`, supports expected-status assertions. SSH-level smokes stay in `tests/smoke/*.exp`. |
+| `tests/smokes/suite_test.go` | `TestSmokeSuite` — registered scenarios against the HTTP tool surface (`/api/world/*`): `healthz_and_world_summary`, `spawn_group_reflects_world` (readback by ID, not count arithmetic), `announce_accepted`, `despawn_removed`, `persisted_world_marker` (create/update/remove row + live apply + version bumps), authored placements (object place readback, terrain glyph patch + bad-payload 400, PATCH update readback, DELETE remove + idempotent 404), and town-store authoring (`town_store_authored_counter`, `town_store_namespace_rejected` → 400, `door_tile_rejects_hostile_anchor` → 400). Ends with `no_residue_after_run`; all authored names carry a unique `smk<hex>:` run prefix and use `t.Cleanup` despawn/remove helpers. |
+| `tests/smokes/helpers.go` | Unique run-prefix naming (`newRunPrefix`, `uniqueName`), readback/spawn/place/cleanup helpers (`worldEnemies`, `spawnRef`, `cleanupEnemy`, `worldObjects`, `cleanupObject`, `placeObject`, `placeVillage`, terrain/tile helpers, `expectAPIError`, `assertNoResidue`). |
+| `tests/smoketest/env.go` | `Env` client: live deployed server when `GAME_SMOKE_URL` is set, otherwise an in-process standalone game + httpapi stack with memory state, pinned seed `20260909`, and fixed test token; `GAME_SMOKE_LIVE_ONLY=1` forbids the standalone path. Live mode fails loudly if the URL is unreachable, `AIMUD_ADMIN_TOKEN` is missing, or the URL is empty with live-only set; sends `AIMUD_ADMIN_TOKEN` as bearer auth, pings `/healthz` with bounded retries first, supports expected-status assertions. SSH-level smokes stay in `tests/smoke/*.exp`. |
 | `tests/harness_mock/main.go` | Tiny OpenAI-compatible mock (`GET /v1/models`, `POST /v1/chat/completions`) used by `harness-mock.yml` to boot the real server + harness without a model. |
 
 Run the stored smokes:
@@ -176,7 +182,8 @@ Run the stored smokes:
   the token is unset. The tool surface is `GET /api/world`,
   `GET/POST /api/world/enemies`, `DELETE /api/world/enemies/{id}`,
   `POST /api/world/announce`, `GET/POST /api/world/objects`,
-  `PATCH/DELETE /api/world/objects/{id}`, `POST /api/world/terrain`.
+  `PATCH/DELETE /api/world/objects/{id}`, `POST /api/world/terrain`, and
+  `GET /api/world/tile?x=&y=`.
 - Tests: `persist_test.go`, `events_test.go`, `tools_test.go`,
   `tstore_test.go`, `httpapi/server_test.go`, `tests/smokes/`, and
   `storage/world_test.go` integration coverage.
@@ -286,9 +293,10 @@ Run the stored smokes:
   `NoClientAuthCallback` returning
   `PartialSuccessError{Next: {PublicKeyCallback, KeyboardInteractiveCallback}}`
   — keyed clients authenticate via publickey without prompting; keyless
-  clients need one empty keyboard-interactive reply (smokes send `"\r"`)
-  and get a unique per-session guest identity (`guest:<random>`,
-  `Identity.IsGuest`) rather than a shared guest player slot.
+  clients pass the keyboard-interactive guest gate (press-enter instruction +
+  "user name" prompt; smokes answer both) and get a unique per-session guest
+  identity (`guest:<random>`, `Identity.IsGuest`) rather than a shared guest
+  player slot.
 - `x/crypto` ≥0.35 for `NoClientAuthCallback`/`PartialSuccessError`
   (module is on v0.53; charm ssh v0.0.0-2025… overlays its pub key
   handler AFTER the ServerConfigCallback config — the callback wins).
