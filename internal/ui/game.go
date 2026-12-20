@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/sp4aceman/ai-mud/internal/auth"
 	"github.com/sp4aceman/ai-mud/internal/game"
+	"github.com/sp4aceman/ai-mud/internal/storage"
 )
 
 // stateTickEvery is how often the screen syncs authoritative state from
@@ -19,10 +22,27 @@ import (
 // respawns) into the panels.
 var stateTickEvery = 2 * time.Second
 
-type stateTickMsg struct{}
+// tickToken identifies one GameScreen's tick chain. Identity swaps build
+// a fresh screen with a fresh token; ticks already in flight from the old
+// screen carry its token and are dropped instead of starting a second
+// chain. A sequence compares tokens robustly even if the allocator
+// reused an empty-struct address.
+type tickToken struct{ seq uint64 }
+
+var tickSeq atomic.Uint64
+
+func newTickToken() *tickToken { return &tickToken{seq: tickSeq.Add(1)} }
+
+type stateTickMsg struct {
+	token *tickToken
+}
 
 func stateTick() tea.Cmd {
 	return tea.Tick(stateTickEvery, func(time.Time) tea.Msg { return stateTickMsg{} })
+}
+
+func stateTickFor(token *tickToken) tea.Cmd {
+	return tea.Tick(stateTickEvery, func(time.Time) tea.Msg { return stateTickMsg{token: token} })
 }
 
 // verify steps inside the overlay: reveal/copy the one-time password,
@@ -82,6 +102,9 @@ type GameScreen struct {
 	// cache key extras: the window itself is part of the identity —
 	// a pan or a pane change re-cuts the slice, a plain move doesn't.
 	cacheCamX, cacheCamY, cacheW, cacheH int
+
+	// tick identifies this screen's single stateTick chain.
+	tick *tickToken
 }
 
 // camPad is the dead-zone padding: how many tiles of runway the player
@@ -98,16 +121,17 @@ func scheduleResize() tea.Cmd {
 	return tea.Tick(resizeDebounce, func(time.Time) tea.Msg { return resizeDoneMsg{} })
 }
 
-func newGameScreen(id auth.Identity, pc game.PlayerView) GameScreen {
+func newGameScreen(id auth.Identity, pc game.PlayerView, accts *auth.Accounts) GameScreen {
 	g := GameScreen{
 		id:    id,
 		fp:    id.Fingerprint,
 		pc:    pc,
-		accts: auth.NewAccounts(nil),
+		accts: accts,
+		tick:  newTickToken(),
 		// key-backed sessions are verified by the handshake itself;
 		// only password-only accounts (anonymous creations that
 		// somehow skipped the ack) carry the nudge + quit guard
-		unverified: id.Verified == false && id.User.Name != "guest",
+		unverified: !id.Verified && !isGuestIdentity(id),
 	}
 	g.vInput = textinput.New()
 	g.vInput.CharLimit = 32
@@ -134,24 +158,20 @@ func (g GameScreen) cv() game.CombatView {
 	return nil
 }
 
-func (g GameScreen) Init() tea.Cmd { return stateTick() }
+func (g GameScreen) Init() tea.Cmd { return stateTickFor(g.tick) }
 
 func (g GameScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case stateTickMsg:
+		// a tick from a replaced GameScreen (identity swap) must not
+		// keep a second chain alive
+		if msg.token != nil && (g.tick == nil || msg.token.seq != g.tick.seq) {
+			return g, nil
+		}
 		// keys land a fresh Result themselves; the pull is near-free,
 		// so keep it simple and always refresh
-		if g.pc != nil {
-			if p, ok := g.pc.State(g.fp); ok {
-				g.p = p
-			}
-			if c := g.cv(); c != nil {
-				g.world = c.WorldView(g.fp)
-			}
-			g.panCamera()
-			g.refreshTerrainCache()
-		}
-		return g, stateTick()
+		g.refreshFromServer()
+		return g, stateTickFor(g.tick)
 	case resizeDoneMsg:
 		// trailing edge of the resize streak: one regen per burst.
 		// The world only GROWS to fit a bigger pane — a smaller pane
@@ -192,6 +212,40 @@ func (g GameScreen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return g.keyInput(msg)
 	}
 	return g, nil
+}
+
+// refreshFromServer pulls authoritative player/world state plus the
+// server-driven overlay snapshots (fight/shop/talk/stay) on each tick,
+// so stay stages advance and stale overlays clear without a keypress.
+// CombatView.Command("noop") returns the same Result shape as actions;
+// plain PlayerView fakes fall back to State/WorldView.
+func (g *GameScreen) refreshFromServer() {
+	if g.pc == nil {
+		return
+	}
+	if c := g.cv(); c != nil {
+		r := c.Command(g.fp, "noop", 0)
+		if r.Player.MaxHP != 0 || r.Player.Fingerprint != "" || r.Player.Name != "" {
+			g.p = r.Player
+		} else if p, ok := g.pc.State(g.fp); ok {
+			g.p = p
+		}
+		if r.World.W != 0 || len(r.World.Tiles) > 0 {
+			g.world = r.World
+		} else {
+			g.world = c.WorldView(g.fp)
+		}
+		g.fight = r.Fight
+		g.shop = r.Shop
+		g.talk = r.Talk
+		g.stay = r.Stay
+	} else {
+		if p, ok := g.pc.State(g.fp); ok {
+			g.p = p
+		}
+	}
+	g.panCamera()
+	g.refreshTerrainCache()
 }
 
 // keyInput handles keys in priority order: quit guard, verify overlay,
@@ -251,6 +305,8 @@ func (g GameScreen) keyInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			case "esc", "enter":
 				g.apply(c.Command(g.fp, "close", 0))
 			case "i":
+				// close the server-side browse session before the pack
+				g.apply(c.Command(g.fp, "close", 0))
 				g.shop = nil
 				g.inv = true
 			}
@@ -300,6 +356,7 @@ func (g GameScreen) keyInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			g.verify = true
 			g.vErr = ""
 			g.vMode = ""
+			g.vInput.SetValue("")
 			g.vInput.Blur()
 		}
 	case "i":
@@ -327,52 +384,77 @@ func (g GameScreen) keyInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 // verifyInput drives the verify-now overlay: copy/set password, pick
-// your own name.
+// your own name. Letter shortcuts are only active in the chooser; while
+// typing in the name/password input every key goes to the input model.
 func (g GameScreen) verifyInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if g.vMode != "" {
+		switch msg.String() {
+		case "esc":
+			// cancel input mode; clear any typed name/secret
+			g.vMode = ""
+			g.vInput.SetValue("")
+			g.vInput.Blur()
+			g.vErr = ""
+			return g, nil
+		case "enter":
+			val := strings.TrimSpace(g.vInput.Value())
+			if val == "" {
+				if g.vMode == "name" {
+					g.vErr = "name cannot be empty — try again"
+				} else {
+					g.vErr = "password cannot be empty — try again"
+				}
+				return g, nil
+			}
+			if g.vMode == "name" {
+				if !ValidName(val) {
+					g.vErr = "names are 3–16 chars, letters first"
+					return g, nil
+				}
+				if err := g.accts.RenameAccount(g.id.User.Name, val); err != nil {
+					if errors.Is(err, storage.ErrConflict) {
+						g.vErr = "name taken — choose another"
+					} else {
+						g.vErr = "could not rename — try again"
+					}
+					return g, nil
+				}
+				g.clearVerifyInput()
+				return g.applyIdentity(val)
+			}
+			// password mode: setting your own is the ack
+			if err := g.accts.SetPassword(g.id.User.Name, val); err != nil {
+				g.vErr = "could not set password — try again"
+				return g, nil
+			}
+			g.clearVerifyInput()
+			return g.applyIdentity(g.id.User.Name)
+		default:
+			var cmd tea.Cmd
+			g.vInput, cmd = g.vInput.Update(msg)
+			return g, cmd
+		}
+	}
+
 	switch msg.String() {
 	case "esc":
 		g.verify = false
-		g.vMode = ""
+		g.clearVerifyInput()
 		g.vErr = ""
-		g.vInput.Blur()
 		return g, nil
 	case "enter":
-		if g.vMode == "" {
-			return g, nil
-		}
-		val := strings.TrimSpace(g.vInput.Value())
-		if val == "" {
-			g.vErr = "empty — try again"
-			return g, nil
-		}
-		if g.vMode == "name" {
-			if !ValidName(val) {
-				g.vErr = "names are 3–16 chars, letters first"
-				return g, nil
-			}
-			if err := g.accts.RenameAccount(g.id.User.Name, val); err != nil {
-				g.vErr = "name taken — choose another"
-				return g, nil
-			}
-			g.vMode = ""
-			g.vInput.Blur()
-			return g.applyIdentity(val)
-		}
-		// password mode: setting your own is the ack
-		if err := g.accts.SetPassword(g.id.User.Name, val); err != nil {
-			g.vErr = "the dark refused it — try again"
-			return g, nil
-		}
-		return g.applyIdentity(g.id.User.Name)
+		return g, nil
 	case "c":
 		// mark the generated password as acknowledged/kept
 		if err := g.accts.AckPassword(g.id.User.Name); err != nil {
-			g.vErr = "failed to ack — retry"
+			g.vErr = "could not acknowledge the password — try again"
 			return g, nil
 		}
+		g.clearVerifyInput()
 		return g.applyIdentity(g.id.User.Name)
 	case "n":
 		g.vMode = "name"
+		g.vInput.SetValue("")
 		g.vInput.EchoMode = textinput.EchoNormal
 		g.vInput.Placeholder = "new name"
 		g.vInput.Focus()
@@ -380,6 +462,7 @@ func (g GameScreen) verifyInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return g, textinput.Blink
 	case "p":
 		g.vMode = "pass"
+		g.vInput.SetValue("")
 		g.vInput.EchoMode = textinput.EchoPassword
 		g.vInput.EchoCharacter = '•'
 		g.vInput.Placeholder = "your own password"
@@ -387,13 +470,15 @@ func (g GameScreen) verifyInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		g.vErr = ""
 		return g, textinput.Blink
 	}
-
-	if g.vMode != "" {
-		var cmd tea.Cmd
-		g.vInput, cmd = g.vInput.Update(msg)
-		return g, cmd
-	}
 	return g, nil
+}
+
+// clearVerifyInput resets the verify input state so a stale name or
+// secret is never resubmitted after closing/switching modes.
+func (g *GameScreen) clearVerifyInput() {
+	g.vMode = ""
+	g.vInput.SetValue("")
+	g.vInput.Blur()
 }
 
 // applyIdentity refetches the account state and swaps the identity —
@@ -401,10 +486,11 @@ func (g GameScreen) verifyInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (g GameScreen) applyIdentity(name string) (tea.Model, tea.Cmd) {
 	acc, err := g.accts.Account(name)
 	if err != nil {
-		g.vErr = "storage hiccup — verified locally"
+		g.vErr = "could not refresh the account — verified locally"
 		// optimistic: mark session-verified, keep playing
 		g.unverified = false
 		g.verify = false
+		g.clearVerifyInput()
 		return g, nil
 	}
 	id := g.accts.IdentityForAccount(acc)
@@ -470,7 +556,7 @@ func (g GameScreen) View() string {
 		hintTxt = "[enter] next line · esc walk away"
 	case g.stay != nil:
 		if g.stay.Offer {
-			hintTxt = fmt.Sprintf("%s — a bed takes %d · [enter] rest · [esc] decline", g.stay.Keeper, g.stay.Cost)
+			hintTxt = fmt.Sprintf("%s — a bed takes %d · [enter] rest · [esc] decline", game.SanitizeText(g.stay.Keeper), g.stay.Cost)
 		} else {
 			hintTxt = "asleep… [esc] climb out"
 		}
@@ -522,9 +608,9 @@ func (g GameScreen) View() string {
 // marker when the line carries one, and the modal hints.
 func renderTalk(t *game.Talk) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n\n", t.Name)
+	fmt.Fprintf(&b, "%s\n\n", game.SanitizeText(t.Name))
 	if t.Line < len(t.Lines) {
-		b.WriteString(hint(t.Lines[t.Line].Text) + "\n")
+		b.WriteString(hint(game.SanitizeText(t.Lines[t.Line].Text)) + "\n")
 		if t.Lines[t.Line].Quest != nil {
 			b.WriteString("the giver's eyes harden — a task follows\n")
 		}
@@ -534,7 +620,7 @@ func renderTalk(t *game.Talk) string {
 	} else {
 		fmt.Fprintf(&b, " [enter] next (%d/%d) · esc walk away", t.Line+1, len(t.Lines))
 	}
-	return Panel{Title: "「" + t.TownName + "」", Content: b.String()}.Render()
+	return Panel{Title: "「" + game.SanitizeText(t.TownName) + "」", Content: b.String()}.Render()
 }
 
 // innerSize converts a terminal size into a world size: what's left
@@ -572,18 +658,21 @@ func renderHUD(p game.Player) string {
 func (g GameScreen) renderVerify() string {
 	var b strings.Builder
 	b.WriteString("your body plays under an account born of whim:\n\n")
-	fmt.Fprintf(&b, "  callsign:  %s\n", g.id.User.Name)
+	fmt.Fprintf(&b, "  callsign:  %s\n", game.SanitizeText(g.id.User.Name))
 	b.WriteString("\nyour account can be verified in three ways (any of them):\n\n")
 	b.WriteString("  [c] 'I've copied/kept the one-time password'  ← easiest\n")
 	b.WriteString("  [p] set your own password\n")
 	b.WriteString("  [n] rename yourself afterwards too\n\n")
 	if g.vMode != "" {
 		b.WriteString(g.vInput.View() + "\n")
+		b.WriteString("\nenter save · esc cancel")
 	}
 	if g.vErr != "" {
-		fmt.Fprintf(&b, "\n✗ %s\n", g.vErr)
+		fmt.Fprintf(&b, "\n✗ %s\n", game.SanitizeText(g.vErr))
 	}
-	b.WriteString("\nesc keep playing unverified")
+	if g.vMode == "" {
+		b.WriteString("\nesc keep playing unverified")
+	}
 	return Panel{Title: "Verify Now", Content: b.String()}.Render()
 }
 
@@ -792,7 +881,7 @@ func (g GameScreen) renderLog() string {
 	}
 	lines := make([]string, 0, len(g.log))
 	for _, l := range g.log {
-		lines = append(lines, hint(l))
+		lines = append(lines, hint(game.SanitizeText(l)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -800,11 +889,11 @@ func (g GameScreen) renderLog() string {
 // renderFight is the combat overlay.
 func renderFight(f *game.Fight) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s (x%d) — round %d\n\n", f.Name, f.Count, f.Round)
+	fmt.Fprintf(&b, "%s (x%d) — round %d\n\n", game.SanitizeText(f.Name), f.Count, f.Round)
 	b.WriteString(Bar("they", f.EnemyHP, f.EnemyMaxHP, 10) + "\n")
 	b.WriteString(Bar("you ", f.PlayerHP, f.PlayerMaxHP, 10) + "\n")
 	if f.Last != "" {
-		fmt.Fprintf(&b, "\n%s", f.Last)
+		fmt.Fprintf(&b, "\n%s", game.SanitizeText(f.Last))
 	}
 	b.WriteString("\n\n[a]ttack · [c]ast (3 mana) · [f]lee")
 	return Panel{Title: "unholy duel", Content: b.String()}.Render()
@@ -814,15 +903,16 @@ func renderFight(f *game.Fight) string {
 // title — One shared Store type, the wander cart just has none).
 func renderShop(s *game.Shop) string {
 	var b strings.Builder
-	b.WriteString(s.Pitch + "\n\n")
+	b.WriteString(game.SanitizeText(s.Pitch) + "\n\n")
 	for i, w := range s.Lines {
-		fmt.Fprintf(&b, "  [%d] %-18s %-22s %dc\n", i+1, w.Name, w.Desc, w.Price)
+		fmt.Fprintf(&b, "  [%d] %-18s %-22s %dc\n", i+1,
+			game.SanitizeText(w.Name), game.SanitizeText(w.Desc), w.Price)
 	}
 	b.WriteString("\nesc close")
 	if s.Town != "" {
-		return Panel{Title: fmt.Sprintf("%s — %s", s.Town, s.Keeper), Content: b.String()}.Render()
+		return Panel{Title: fmt.Sprintf("%s — %s", game.SanitizeText(s.Town), game.SanitizeText(s.Keeper)), Content: b.String()}.Render()
 	}
-	return Panel{Title: s.Keeper, Content: b.String()}.Render()
+	return Panel{Title: game.SanitizeText(s.Keeper), Content: b.String()}.Render()
 }
 
 // renderPack is the pack overlay (the hint's names derive from the
@@ -833,12 +923,13 @@ func renderPack(p game.Player) string {
 		b.WriteString("— nothing yet —\n")
 	} else {
 		for name, n := range p.Inventory {
-			fmt.Fprintf(&b, "%-16s x%d\n", name, n)
+			fmt.Fprintf(&b, "%-16s x%d\n", game.SanitizeText(name), n)
 		}
 	}
 	pot := game.PackPotions()
 	if len(pot) == 2 {
-		fmt.Fprintf(&b, "\nu use %s · m sip %s · esc close", pot[0].Name, pot[1].Name)
+		fmt.Fprintf(&b, "\nu use %s · m sip %s · esc close",
+			game.SanitizeText(pot[0].Name), game.SanitizeText(pot[1].Name))
 	} else {
 		b.WriteString("\nesc close")
 	}
@@ -861,14 +952,14 @@ func shortFP(fp string) string {
 // healing promise; the game tick drives the stages (esc climbs out).
 func renderStay(st *game.Stay) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s's inn\n\n", st.TownName)
+	fmt.Fprintf(&b, "%s's inn\n\n", game.SanitizeText(st.TownName))
 	if st.Offer {
-		fmt.Fprintf(&b, "%s: \"a bed takes %d coins — sleep until dawn?\"\n\n", st.Keeper, st.Cost)
+		fmt.Fprintf(&b, "%s: \"a bed takes %d coins — sleep until dawn?\"\n\n", game.SanitizeText(st.Keeper), st.Cost)
 		b.WriteString(hint("[enter] sleep · [esc] decline"))
 		return Panel{Title: "Rest", Content: b.String()}.Render()
 	}
 	if st.Stage < len(st.Lines) {
-		b.WriteString(hint(st.Lines[st.Stage]))
+		b.WriteString(hint(game.SanitizeText(st.Lines[st.Stage])))
 	}
 	if !st.Healed {
 		b.WriteString(fmt.Sprintf("\nsleeping %d/%d", st.Stage+1, len(st.Lines)))

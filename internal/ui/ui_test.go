@@ -185,17 +185,30 @@ func TestWizardFullWalk(t *testing.T) {
 	}
 }
 
-func TestWizardKeyedSkipsReveal(t *testing.T) {
-	// keyed fresh session: the handshake already verified the player —
-	// no password requirement, straight into the world
+func TestWizardKeyedFreshShowsFallbackReveal(t *testing.T) {
+	// keyed fresh session: the handshake already verified the player,
+	// but the generated fallback password is surfaced once rather than
+	// silently dropped.
 	id := testIdentity()
 	id.AccountFresh = true
 	id.NewPassword = "generated-never-typed-1"
 	r, _ := newTestRouterWith(id)
 
 	r = drive(t, r, "2", "T", "h", "o", "r", "enter", "enter", "y")
-	if _, ok := activeScreen(r.(Router)).(GameScreen); !ok {
-		t.Fatalf("keyed sessions skip the reveal: got %T", activeScreen(r.(Router)))
+	w, ok := activeScreen(r.(Router)).(charWizard)
+	if !ok || w.step != stepReveal {
+		t.Fatalf("keyed fresh sessions should show the fallback password reveal, got %T", activeScreen(r.(Router)))
+	}
+	if w.reveal != id.NewPassword {
+		t.Fatalf("reveal should carry the handshake password: %q", w.reveal)
+	}
+	r = drive(t, r, "enter")
+	gs, ok := activeScreen(r.(Router)).(GameScreen)
+	if !ok {
+		t.Fatalf("enter on reveal should land in the game, got %T", activeScreen(r.(Router)))
+	}
+	if gs.id.User.Name != "Thor" || gs.id.NewPassword != "" || gs.id.AccountFresh {
+		t.Fatalf("identity should keep chosen name and consume the one-shot password: %+v", gs.id)
 	}
 	if r.View() == "" {
 		t.Fatal("game view should render")
@@ -235,13 +248,31 @@ func TestWizardRestartWithN(t *testing.T) {
 	}
 }
 
-func TestRevealEscBacksOutToConfirm(t *testing.T) {
-	// anonymous session (the reveal path)
+func TestRevealEscReturnsToLandingWithAccountRetained(t *testing.T) {
+	// approved behavior (OQ-5): confirm is the last editable step;
+	// reveal Esc must never return to confirm/re-create the account.
 	r, _ := newTestRouterWith(anonTestIdentity())
 	r = drive(t, r, "2", "T", "h", "o", "r", "enter", "enter", "y", "esc")
-	w := activeScreen(r.(Router)).(charWizard)
-	if w.step != stepConfirm {
-		t.Fatalf("esc on the reveal should return to confirm, step=%d", w.step)
+	landing, ok := activeScreen(r.(Router)).(Landing)
+	if !ok {
+		t.Fatalf("esc on the reveal should return to landing, got %T", activeScreen(r.(Router)))
+	}
+	if landing.id.User.Name != "Thor" {
+		t.Fatalf("landing should retain the created account name, got %q", landing.id.User.Name)
+	}
+	if landing.notice == "" || !strings.Contains(strings.ToLower(landing.notice), "verify") {
+		t.Fatalf("landing should prompt to re-verify/set password, notice=%q", landing.notice)
+	}
+	accts := r.(Router).accts
+	acc, err := accts.Account("Thor")
+	if err != nil {
+		t.Fatalf("created account must be retained after reveal Esc: %v", err)
+	}
+	if acc.PasswordAcked {
+		t.Fatal("skipping the reveal must not mark the account as acked")
+	}
+	if verified, _ := accts.Verified("Thor"); verified {
+		t.Fatal("account should remain unverified until acked/set")
 	}
 }
 
@@ -376,8 +407,9 @@ func TestValidName(t *testing.T) {
 }
 
 func TestLandingViewShowsIdentity(t *testing.T) {
-	l, _ := newTestRouter()
-	l, _ = l.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	l := NewRouterWithAccounts(anonTestIdentity(), nil, nil)
+	m, _ := l.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	l = m.(Router)
 	v := l.View()
 	if !strings.Contains(v, "guest") {
 		t.Error("landing should show connected identity")
@@ -387,6 +419,39 @@ func TestLandingViewShowsIdentity(t *testing.T) {
 	}
 	if !strings.Contains(v, "█████╗") {
 		t.Error("landing should render the ASCII logo")
+	}
+}
+
+func TestLandingKeyedAccountNamedGuestIsNotGuest(t *testing.T) {
+	// guest sentinel collision fix: a keyed account named "guest" is a
+	// real account, not the anonymous guest session.
+	id := auth.Identity{
+		Fingerprint: "SHA256:keyedguest",
+		User:        auth.User{ID: "guest", Name: "guest"},
+		Verified:    true,
+	}
+	l := NewRouterWithAccounts(id, nil, nil)
+	m, _ := l.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	l = m.(Router)
+	v := l.View()
+	if !strings.Contains(v, "Play as guest") || !strings.Contains(v, "Switch account") {
+		t.Fatalf("keyed account named guest should get account menu, got %q", v)
+	}
+	if strings.Contains(v, "Join World") {
+		t.Fatal("keyed account named guest must not be treated as anonymous guest")
+	}
+
+	// unverified guard uses the same helper, not Name == "guest"
+	accts := auth.NewAccounts(nil)
+	unverified := id
+	unverified.Verified = false
+	g := newGameScreen(unverified, nil, accts)
+	if !g.unverified {
+		t.Fatal("verified=false keyed identity named guest must still be unverified")
+	}
+	guest := newGameScreen(anonTestIdentity(), nil, accts)
+	if guest.unverified {
+		t.Fatal("anonymous guest identity must not carry the unverified banner")
 	}
 }
 
@@ -770,5 +835,443 @@ func TestUIStoreOverlayUnmountsOnClose(t *testing.T) {
 	gs = activeScreen(r.(Router)).(GameScreen)
 	if gs.shop != nil {
 		t.Fatal("the overlay must never resurrect from a stale mirror")
+	}
+}
+
+// --- WP-07 wiring, UX and sanitization regressions ---------------------------
+
+// fakeCombat is a small PlayerView+CombatView fake that records server
+// commands and returns a mutable Result snapshot.
+type fakeCombat struct {
+	player   game.Player
+	world    game.World
+	result   game.Result
+	commands []string
+}
+
+func newFakeCombat() *fakeCombat {
+	w := game.World{W: game.WorldW, H: game.WorldH, Tiles: make([]string, game.WorldH)}
+	for i := range w.Tiles {
+		w.Tiles[i] = strings.Repeat(",", game.WorldW)
+	}
+	p := game.Player{
+		Fingerprint: "SHA256:fakefp", Name: "Tester", Level: 1,
+		HP: 10, MaxHP: 10, Mana: 5, MaxMana: 5, X: 5, Y: 5,
+		Inventory: map[string]int{},
+	}
+	return &fakeCombat{player: p, world: w, result: game.Result{Player: p, World: w}}
+}
+
+func (f *fakeCombat) Join(string, string) game.Player  { return f.player }
+func (f *fakeCombat) State(string) (game.Player, bool) { return f.player, true }
+func (f *fakeCombat) Move(_ string, dx, dy int) (game.Player, bool) {
+	f.player.X += dx
+	f.player.Y += dy
+	return f.player, true
+}
+func (f *fakeCombat) WorldView(string) game.World { return f.world }
+func (f *fakeCombat) Interact(string, int, int) game.Result {
+	f.commands = append(f.commands, "interact")
+	return f.result
+}
+func (f *fakeCombat) Command(_ string, cmd string, _ int) game.Result {
+	f.commands = append(f.commands, cmd)
+	if cmd == "close" {
+		f.result.Shop = nil
+	}
+	return f.result
+}
+func (f *fakeCombat) Resize(string, int, int) game.Result { return f.result }
+
+func fakeGameIdentity() auth.Identity {
+	return auth.Identity{
+		Fingerprint: "SHA256:fakefp",
+		User:        auth.User{ID: "Tester", Name: "Tester"},
+		Verified:    true,
+	}
+}
+
+func TestNewRouterDirectGameLandsInGame(t *testing.T) {
+	stateTickEvery = time.Millisecond
+	accts := auth.NewAccounts(nil)
+	world := game.NewServer()
+	world.DebugFlattenWorld()
+	id := testIdentity()
+
+	r := NewRouterDirectGame(id, world, accts)
+	gs, ok := activeScreen(r).(GameScreen)
+	if !ok {
+		t.Fatalf("NewRouterDirectGame should land on ScreenGame, got %T", activeScreen(r))
+	}
+	if _, ok := world.State(id.Fingerprint); !ok {
+		t.Fatal("direct game router should join the player")
+	}
+	if gs.accts != accts {
+		t.Fatal("GameScreen must receive the router's shared Accounts")
+	}
+}
+
+func TestSingleTickChainSurvivesIdentitySwapAndWindowPriming(t *testing.T) {
+	stateTickEvery = time.Millisecond
+	accts := auth.NewAccounts(nil)
+	fc := newFakeCombat()
+	id := fakeGameIdentity()
+
+	r := NewRouterDirectGame(id, fc, accts)
+	oldGS := activeScreen(r).(GameScreen)
+	oldToken := oldGS.tick
+	if oldToken == nil {
+		t.Fatal("game screen must have a tick token")
+	}
+
+	// simulate a WindowSizeMsg primed router swap: the new screen keeps
+	// the terminal dimensions
+	m, _ := r.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	r = m.(Router)
+	m, swapCmd := r.Update(identitySwapMsg{id: id, next: ScreenGame})
+	r = m.(Router)
+	newGS := activeScreen(r).(GameScreen)
+	if newGS.width != 80 || newGS.height != 24 {
+		t.Fatalf("identity swap should prime new GameScreen size: %dx%d", newGS.width, newGS.height)
+	}
+	if newGS.tick == nil || newGS.tick.seq == oldToken.seq {
+		t.Fatal("identity swap should mint a fresh tick token")
+	}
+	if swapCmd == nil {
+		t.Fatal("identity swap should schedule the new screen init")
+	}
+
+	// stale tick from the replaced screen is dropped and does not call
+	// the world or schedule another tick
+	fc.commands = nil
+	m, staleCmd := r.Update(stateTickMsg{token: oldToken})
+	r = m.(Router)
+	if staleCmd != nil {
+		t.Fatal("stale stateTick must not schedule a new tick chain")
+	}
+	if len(fc.commands) != 0 {
+		t.Fatalf("stale stateTick must not refresh/call the world: %v", fc.commands)
+	}
+
+	// fresh tick refreshes exactly once and continues only its token
+	gsAfter := activeScreen(r).(GameScreen)
+	freshToken := gsAfter.tick
+	m, nextCmd := r.Update(stateTickMsg{token: freshToken})
+	r = m.(Router)
+	if nextCmd == nil {
+		t.Fatal("fresh stateTick must schedule the next tick")
+	}
+	if len(fc.commands) != 1 || fc.commands[0] != "noop" {
+		t.Fatalf("fresh tick should issue one noop refresh, got %v", fc.commands)
+	}
+	freshMsg, ok := nextCmd().(stateTickMsg)
+	if !ok || freshMsg.token == nil || freshMsg.token.seq != freshToken.seq {
+		t.Fatalf("next tick should carry the active token, got %#v", freshMsg)
+	}
+}
+
+func TestVerifyTypingDoesNotTriggerShortcutsOrResubmitStaleInput(t *testing.T) {
+	stateTickEvery = time.Millisecond
+	accts := auth.NewAccounts(nil)
+	acc, _, err := accts.CreateNamed("Thor")
+	if err != nil {
+		t.Fatalf("CreateNamed: %v", err)
+	}
+	id := accts.IdentityForAccount(acc) // anonymous, unacked
+	var r tea.Model = NewRouterDirectGame(id, nil, accts)
+
+	r = drive(t, r, "v")
+	gs := activeScreen(r.(Router)).(GameScreen)
+	if !gs.verify {
+		t.Fatal("v should open the verify overlay")
+	}
+	// mode-specific empty error
+	r = drive(t, r, "n", "enter")
+	gs = activeScreen(r.(Router)).(GameScreen)
+	if !strings.Contains(gs.vErr, "name") {
+		t.Fatalf("empty name error should be mode-specific, got %q", gs.vErr)
+	}
+
+	// typing c/a/t/n/p inside the name input must edit the input only
+	r = drive(t, r, "c")
+	gs = activeScreen(r.(Router)).(GameScreen)
+	if !gs.verify || gs.vMode != "name" || gs.vInput.Value() != "c" {
+		t.Fatalf("typing c in name input must not ack/close: verify=%v mode=%q val=%q",
+			gs.verify, gs.vMode, gs.vInput.Value())
+	}
+	if verified, _ := accts.Verified("Thor"); verified {
+		t.Fatal("typing c in name input must not ack the account")
+	}
+	r = drive(t, r, "a", "t", "n", "p")
+	gs = activeScreen(r.(Router)).(GameScreen)
+	if gs.vInput.Value() != "catnp" {
+		t.Fatalf("typing should append to input, got %q", gs.vInput.Value())
+	}
+	if gs.vMode != "name" {
+		t.Fatalf("typing p/n in input must not switch modes, got %q", gs.vMode)
+	}
+
+	// esc cancels input mode and clears the stale value
+	r = drive(t, r, "esc")
+	gs = activeScreen(r.(Router)).(GameScreen)
+	if !gs.verify || gs.vMode != "" || gs.vInput.Value() != "" {
+		t.Fatalf("esc in input should return to chooser with cleared input: verify=%v mode=%q val=%q",
+			gs.verify, gs.vMode, gs.vInput.Value())
+	}
+
+	// password mode: c/n/p are literal characters, secret not acted on
+	r = drive(t, r, "p", "c", "n", "p")
+	gs = activeScreen(r.(Router)).(GameScreen)
+	if gs.vMode != "pass" || gs.vInput.Value() != "cnp" {
+		t.Fatalf("typing cnp in password input should stay in pass mode: mode=%q val=%q",
+			gs.vMode, gs.vInput.Value())
+	}
+	if verified, _ := accts.Verified("Thor"); verified {
+		t.Fatal("typing in password input must not set/ack the password")
+	}
+	r = drive(t, r, "esc")
+	gs = activeScreen(r.(Router)).(GameScreen)
+	if !gs.verify || gs.vMode != "" || gs.vInput.Value() != "" {
+		t.Fatalf("esc in password input should clear the secret: verify=%v mode=%q val=%q",
+			gs.verify, gs.vMode, gs.vInput.Value())
+	}
+	r = drive(t, r, "esc")
+	gs = activeScreen(r.(Router)).(GameScreen)
+	if gs.verify {
+		t.Fatal("esc in chooser should close verify overlay")
+	}
+}
+
+func TestVerifySharedAccountsPersistRenameSetPasswordAck(t *testing.T) {
+	stateTickEvery = time.Millisecond
+	accts := auth.NewAccounts(nil)
+	acc, _, err := accts.CreateNamed("Thor")
+	if err != nil {
+		t.Fatalf("CreateNamed: %v", err)
+	}
+	id := accts.IdentityForAccount(acc)
+	var r tea.Model = NewRouterDirectGame(id, nil, accts)
+
+	// rename persists (and typing n in the name is literal)
+	r = drive(t, r, "v", "n", "B", "r", "y", "n", "enter")
+	gs := activeScreen(r.(Router)).(GameScreen)
+	if gs.id.User.Name != "Bryn" {
+		t.Fatalf("renamed identity should be Bryn, got %q", gs.id.User.Name)
+	}
+	if got, err := accts.Account("Bryn"); err != nil || got.Name != "Bryn" {
+		t.Fatalf("rename must persist in shared Accounts: %+v err=%v", got, err)
+	}
+	if _, err := accts.Account("Thor"); err == nil {
+		t.Fatal("old account name should be gone after rename")
+	}
+	if !gs.unverified {
+		t.Fatal("renaming is not an ack; account stays unverified")
+	}
+
+	// set password persists + acks
+	r = drive(t, r, "v", "p", "c", "a", "t", "n", "a", "p", "1", "2", "3", "enter")
+	gs = activeScreen(r.(Router)).(GameScreen)
+	if !gs.id.Verified || gs.unverified {
+		t.Fatalf("set password should verify identity: %+v", gs.id)
+	}
+	if verified, _ := accts.Verified("Bryn"); !verified {
+		t.Fatal("SetPassword must persist PasswordAcked in shared Accounts")
+	}
+	if _, err := accts.Login("Bryn", "catnap123", "ssh", ""); err != nil {
+		t.Fatalf("new password should log in against shared Accounts: %v", err)
+	}
+
+	// ack persists on another account
+	acc2, _, err := accts.CreateNamed("Aria")
+	if err != nil {
+		t.Fatalf("CreateNamed Aria: %v", err)
+	}
+	var r2 tea.Model = NewRouterDirectGame(accts.IdentityForAccount(acc2), nil, accts)
+	r2 = drive(t, r2, "v", "c")
+	gs2 := activeScreen(r2.(Router)).(GameScreen)
+	if gs2.verify || gs2.unverified || !gs2.id.Verified {
+		t.Fatalf("ack should close overlay and verify: %+v", gs2.id)
+	}
+	if verified, _ := accts.Verified("Aria"); !verified {
+		t.Fatal("AckPassword must persist in shared Accounts")
+	}
+}
+
+func TestStateTickRefreshesStayAndClearsStaleOverlays(t *testing.T) {
+	accts := auth.NewAccounts(nil)
+	fc := newFakeCombat()
+	gs := newGameScreen(fakeGameIdentity(), fc, accts)
+
+	stay := &game.Stay{TownName: "Inn", Keeper: "Mira", Lines: []string{"one", "two"}, Stage: 0}
+	fc.result.Stay = stay
+	fc.result.Shop = &game.Shop{Keeper: "Quinn", Pitch: "hi", Lines: []game.ShopItem{{Name: "tonic"}}}
+	fc.result.Talk = &game.Talk{Name: "Nia", TownName: "Inn", Lines: []game.TalkLine{{Text: "hello"}}}
+	fc.result.Fight = &game.Fight{Name: "ghouls", EnemyHP: 5, EnemyMaxHP: 10, PlayerHP: 10, PlayerMaxHP: 10}
+
+	m, cmd := gs.Update(stateTickMsg{})
+	gs = m.(GameScreen)
+	if cmd == nil {
+		t.Fatal("state tick must reschedule")
+	}
+	if gs.stay == nil || gs.stay.Stage != 0 {
+		t.Fatalf("stay overlay should mount on tick: %+v", gs.stay)
+	}
+	if gs.shop == nil || gs.talk == nil || gs.fight == nil {
+		t.Fatal("talk/shop/fight overlays should mount on tick")
+	}
+
+	// server advances stay stage and closes the other overlays
+	fc.result.Stay = &game.Stay{TownName: "Inn", Keeper: "Mira", Lines: []string{"one", "two"}, Stage: 1}
+	fc.result.Shop = nil
+	fc.result.Talk = nil
+	fc.result.Fight = nil
+	m, _ = gs.Update(stateTickMsg{})
+	gs = m.(GameScreen)
+	if gs.stay == nil || gs.stay.Stage != 1 {
+		t.Fatalf("stay overlay should advance on tick, got %+v", gs.stay)
+	}
+	if gs.shop != nil || gs.talk != nil || gs.fight != nil {
+		t.Fatalf("stale overlays must clear on tick: shop=%v talk=%v fight=%v", gs.shop, gs.talk, gs.fight)
+	}
+}
+
+func TestShopIClosesServerSessionBeforePack(t *testing.T) {
+	accts := auth.NewAccounts(nil)
+	fc := newFakeCombat()
+	gs := newGameScreen(fakeGameIdentity(), fc, accts)
+	gs.shop = &game.Shop{Keeper: "Quinn", Pitch: "hi", Lines: []game.ShopItem{{Name: "tonic"}}}
+	fc.result.Shop = gs.shop
+
+	m, _ := gs.Update(keyMsg("i"))
+	gs = m.(GameScreen)
+	if !gs.inv || gs.shop != nil {
+		t.Fatalf("i should close shop and open pack: inv=%v shop=%v", gs.inv, gs.shop)
+	}
+	if len(fc.commands) == 0 || fc.commands[len(fc.commands)-1] != "close" {
+		t.Fatalf("shop i must send server close command, got %v", fc.commands)
+	}
+}
+
+func TestWizardKeyedPersistsChosenNameAndShowsRevealOnce(t *testing.T) {
+	stateTickEvery = time.Millisecond
+	accts := auth.NewAccounts(nil)
+	id, err := accts.Identify("SHA256:keyfresh-persist")
+	if err != nil {
+		t.Fatalf("Identify: %v", err)
+	}
+	if !id.AccountFresh || id.NewPassword == "" {
+		t.Fatalf("fresh keyed identity expected: %+v", id)
+	}
+	orig := id.User.Name
+
+	var r tea.Model = NewRouterWithAccounts(id, nil, accts)
+	r = drive(t, r, "2", "T", "h", "o", "r", "enter", "down", "enter", "y")
+	w, ok := activeScreen(r.(Router)).(charWizard)
+	if !ok || w.step != stepReveal {
+		t.Fatalf("keyed fresh wizard should show reveal, got %T", activeScreen(r.(Router)))
+	}
+	if w.reveal != id.NewPassword {
+		t.Fatalf("reveal must be the generated fallback password: %q", w.reveal)
+	}
+	got, err := accts.Account("Thor")
+	if err != nil || got.Name != "Thor" {
+		t.Fatalf("chosen name must persist by rename: %+v err=%v", got, err)
+	}
+	if _, err := accts.Account(orig); err == nil {
+		t.Fatal("original auto name should be renamed away")
+	}
+	credAcc, err := accts.LookupByCredential("ssh", "SHA256:keyfresh-persist")
+	if err != nil || credAcc.Name != "Thor" {
+		t.Fatalf("credential must follow renamed account: %+v err=%v", credAcc, err)
+	}
+	if credAcc.PasswordAcked {
+		t.Fatal("reveal should not ack before enter")
+	}
+
+	// Esc skips the one-time reveal but keeps the account and returns to
+	// landing with a re-verify/set-password prompt (never confirm)
+	m, cmd := r.Update(keyMsg("esc"))
+	r = m.(Router)
+	if cmd != nil {
+		if msg := cmd(); msg != nil {
+			m, _ = r.Update(msg)
+			r = m.(Router)
+		}
+	}
+	landing, ok := activeScreen(r.(Router)).(Landing)
+	if !ok {
+		t.Fatalf("reveal Esc should land on Landing, got %T", activeScreen(r.(Router)))
+	}
+	if landing.id.User.Name != "Thor" || landing.notice == "" {
+		t.Fatalf("landing should retain account + prompt: id=%+v notice=%q", landing.id.User, landing.notice)
+	}
+	if _, err := accts.Account("Thor"); err != nil {
+		t.Fatalf("account must remain after reveal Esc: %v", err)
+	}
+}
+
+func TestWizardKeyedRevealEnterAcksAndEnters(t *testing.T) {
+	stateTickEvery = time.Millisecond
+	accts := auth.NewAccounts(nil)
+	id, err := accts.Identify("SHA256:keyfresh-enter")
+	if err != nil {
+		t.Fatalf("Identify: %v", err)
+	}
+	var r tea.Model = NewRouterWithAccounts(id, nil, accts)
+	r = drive(t, r, "2", "T", "h", "o", "r", "enter", "enter", "y", "enter")
+	gs, ok := activeScreen(r.(Router)).(GameScreen)
+	if !ok {
+		t.Fatalf("reveal enter should land in game, got %T", activeScreen(r.(Router)))
+	}
+	if gs.id.User.Name != "Thor" || !gs.id.Verified || gs.id.NewPassword != "" || gs.id.AccountFresh {
+		t.Fatalf("upgraded identity wrong: %+v", gs.id)
+	}
+	if verified, _ := accts.Verified("Thor"); !verified {
+		t.Fatal("reveal enter must ack the account")
+	}
+}
+
+func TestRenderSanitizesDynamicText(t *testing.T) {
+	bad := "Q\x1b[31m\x1b]52;c;x\x07"
+	cases := map[string]string{
+		"talk": renderTalk(&game.Talk{
+			TownName: bad, Name: bad, Lines: []game.TalkLine{{Text: bad}},
+		}),
+		"shop": renderShop(&game.Shop{
+			Keeper: bad, Town: bad, Pitch: bad,
+			Lines: []game.ShopItem{{Name: bad, Desc: bad, Price: 1}},
+		}),
+		"fight": renderFight(&game.Fight{Name: bad, Last: bad, EnemyHP: 1, EnemyMaxHP: 1, PlayerHP: 1, PlayerMaxHP: 1}),
+		"stay":  renderStay(&game.Stay{TownName: bad, Keeper: bad, Offer: true, Cost: 1}),
+		"stay-line": renderStay(&game.Stay{
+			TownName: bad, Lines: []string{bad}, Stage: 0,
+		}),
+		"log": func() string {
+			g := GameScreen{log: []string{bad}}
+			return g.renderLog()
+		}(),
+		"pack": renderPack(game.Player{Inventory: map[string]int{bad: 1}}),
+		"verify": func() string {
+			g := GameScreen{
+				id:   auth.Identity{User: auth.User{ID: "x", Name: bad}},
+				vErr: bad,
+			}
+			return g.renderVerify()
+		}(),
+		"landing": func() string {
+			l := Landing{
+				id:     auth.Identity{User: auth.User{ID: "x", Name: bad}},
+				notice: bad,
+			}
+			return l.View()
+		}(),
+	}
+	for name, out := range cases {
+		if strings.Contains(out, "\x1b[31m") || strings.Contains(out, "\x1b]52") {
+			t.Errorf("%s render leaked raw escape/control sequence: %q", name, out)
+		}
+		if !strings.Contains(out, "Q") {
+			t.Errorf("%s render lost sanitized visible text: %q", name, out)
+		}
 	}
 }
