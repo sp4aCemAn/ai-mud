@@ -89,7 +89,9 @@ type TileEdit struct {
 // the row's own town name ("<town>:<thing>"). Rejected rows never
 // reach buildTown, so nothing can shadow at read time. It also rejects
 // unsafe/over-long authored text in items, NPC names, talk lines and
-// quest specs (controls, ESC/ANSI/OSC, invalid UTF-8, empty names).
+// quest specs (controls, ESC/ANSI/OSC, invalid UTF-8, empty names),
+// caps/dedupes the NPC roster (maxTownNPCs), and enforces quest numeric
+// bounds/objective whitelist consistently with runtime grantQuest.
 func validateVillageData(name string, payload json.RawMessage) error {
 	var d struct {
 		Items []ItemSpec `json:"items"`
@@ -122,10 +124,19 @@ func validateVillageData(name string, payload json.RawMessage) error {
 			seenInv[it.Inv] = true
 		}
 	}
+	if len(d.NPCs) > maxTownNPCs {
+		return fmt.Errorf("village has too many npcs (%d; max %d)", len(d.NPCs), maxTownNPCs)
+	}
+	seenNPC := make(map[string]bool, len(d.NPCs))
 	for _, npc := range d.NPCs {
-		if _, err := sanitizeDisplayName(npc.Name, displayNameMaxRunes); err != nil {
+		npcName, err := sanitizeDisplayName(npc.Name, displayNameMaxRunes)
+		if err != nil {
 			return fmt.Errorf("npc name: %w", err)
 		}
+		if seenNPC[npcName] {
+			return fmt.Errorf("duplicate npc name %q", npcName)
+		}
+		seenNPC[npcName] = true
 		if err := validateDisplayText("npc type", npc.Type, displayNameMaxRunes, false); err != nil {
 			return err
 		}
@@ -143,15 +154,29 @@ func validateVillageData(name string, payload json.RawMessage) error {
 	return nil
 }
 
-// validateQuestText rejects unsafe/empty/over-long quest text fields at
-// tool-write time. Numeric bounds and objective whitelisting live in the
-// quest/economy packages' surfaces.
+// validateQuestText rejects unsafe/empty/over-long quest fields at
+// tool-write time and enforces the same bounds as runtime grantQuest:
+// objective whitelist ("kill" only), count 1..maxQuestCount, rewards
+// 0..maxQuestReward each (negative rewards rejected).
 func validateQuestText(q QuestSpec) error {
 	if err := validateDisplayText("quest title", q.Title, displayTextMaxRunes, true); err != nil {
 		return err
 	}
 	if err := validateDisplayText("quest objective", q.Objective, displayTextMaxRunes, true); err != nil {
 		return err
+	}
+	objective := strings.Join(strings.Fields(q.Objective), " ")
+	if objective != "kill" {
+		return fmt.Errorf("quest objective %q is not supported (want \"kill\")", objective)
+	}
+	if q.Count < 1 || q.Count > maxQuestCount {
+		return fmt.Errorf("quest count out of range [1,%d]", maxQuestCount)
+	}
+	if q.RewardCoins < 0 || q.RewardCoins > maxQuestReward {
+		return fmt.Errorf("quest reward_coins out of range [0,%d]", maxQuestReward)
+	}
+	if q.RewardXP < 0 || q.RewardXP > maxQuestReward {
+		return fmt.Errorf("quest reward_xp out of range [0,%d]", maxQuestReward)
 	}
 	return validateDisplayText("quest target", q.Target, displayNameMaxRunes, true)
 }
@@ -283,6 +308,20 @@ func (s *Server) PlaceObject(spec ObjectSpec) (ObjectSummary, error) {
 	return summary, nil
 }
 
+// townAnchorClaimedLocked reports whether an absolute tile is already a
+// village anchor or a claimed town door. Assumes playersMu is held.
+func (s *Server) townAnchorClaimedLocked(x, y int) bool {
+	if s == nil {
+		return false
+	}
+	for _, o := range s.townRows {
+		if o.Kind == storage.ObjectVillage && o.HomeX == x && o.HomeY == y {
+			return true
+		}
+	}
+	return s.state != nil && s.state.tileAt(x, y) == tileGate && s.townAt(x, y) != 0
+}
+
 // preparePlaceLocked resolves the placement's live anchor and shapes its
 // storage row. Assumes playersMu is held.
 func (s *Server) preparePlaceLocked(spec ObjectSpec) (int, int, storage.WorldObject, error) {
@@ -292,6 +331,17 @@ func (s *Server) preparePlaceLocked(spec ObjectSpec) (int, int, storage.WorldObj
 		// edits carry their own tile deltas; the anchor is nominal
 	} else if spec.X == nil {
 		x, y = w.pickRegionSpot(w.spawnX, w.spawnY, 3)
+		if spec.Kind == storage.ObjectVillage {
+			// anchorless villages also must not land on an existing
+			// town anchor/claimed door; retry the region picker a
+			// bounded number of times before rejecting.
+			for tries := 0; tries < 32 && s.townAnchorClaimedLocked(x, y); tries++ {
+				x, y = w.pickRegionSpot(w.spawnX, w.spawnY, 3)
+			}
+			if s.townAnchorClaimedLocked(x, y) {
+				return 0, 0, storage.WorldObject{}, errors.New("the town door claims that tile — anchor elsewhere")
+			}
+		}
 	} else {
 		// negative coords are LEGAL absolute coords on the infinite
 		// plane — but an anchor must sit AT or one chunk past the
@@ -303,11 +353,19 @@ func (s *Server) preparePlaceLocked(spec ObjectSpec) (int, int, storage.WorldObj
 		if !w.walkableAt(*spec.X, *spec.Y) {
 			return 0, 0, storage.WorldObject{}, errors.New("anchor tile is not walkable")
 		}
+		// A second village on an existing town's anchor is refused, and
 		// a hostile dot must never claim a town's DOOR: the enemy dot
 		// composites over the gate glyph (the door renders as an enemy
 		// while its tile data stays 町 — the walk still enters, but the
 		// map lies). Door-claiming placements are tool-time rejects.
-		if spec.Kind != storage.ObjectVillage && w.tileAt(*spec.X, *spec.Y) == tileGate && s.townAt(*spec.X, *spec.Y) != 0 {
+		if spec.Kind == storage.ObjectVillage {
+			for _, o := range s.townRows {
+				if o.Kind == storage.ObjectVillage && o.HomeX == *spec.X && o.HomeY == *spec.Y {
+					return 0, 0, storage.WorldObject{}, errors.New("a village already claims that anchor")
+				}
+			}
+		}
+		if w.tileAt(*spec.X, *spec.Y) == tileGate && s.townAt(*spec.X, *spec.Y) != 0 {
 			return 0, 0, storage.WorldObject{}, errors.New("the town door claims that tile — anchor elsewhere")
 		}
 		x, y = *spec.X, *spec.Y
@@ -455,6 +513,11 @@ func (s *Server) commitUpdatedLocked(row, oldRow storage.WorldObject) ObjectSumm
 	if row.Kind == storage.ObjectVillage {
 		s.registerTown(row)
 	} else if oldRow.Kind == storage.ObjectVillage {
+		// A village converted to another kind retires every town-bound
+		// artifact: local item namespace, stores/talks/stays/offers, and
+		// the registry entries.
+		s.itemRegistry().clearTownItems(oldRow.Name)
+		s.dropTownStores(row.ID)
 		delete(s.townRows, row.ID)
 		delete(s.towns, row.ID)
 	}

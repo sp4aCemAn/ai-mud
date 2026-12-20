@@ -18,6 +18,14 @@ import (
 // (NarrStore + TalkLine + QuestSpec + Talk live in town.go next to the
 // narration key namespace.)
 
+// Quest bounds (owner-approved defaults OA-7/OQ-11): kill count 1..20,
+// rewards 0..500 each, one active quest per title, bounded quest log.
+const (
+	maxQuestCount  = 20
+	maxQuestReward = 500
+	maxQuestLog    = 20
+)
+
 // cannedConvo is the ALWAYS-available pool: role-and-name flavored
 // one-liners — the game master degrades gracefully, never blocking.
 func cannedConvo(role, npc, town string) []TalkLine {
@@ -60,6 +68,9 @@ type narrWaiter struct {
 // cached tip or authored/canned fallback and hydrates in place when the
 // refresh lands.
 func (s *Server) openTalk(p *Player, t *TownState, i int) {
+	if s == nil || p == nil || t == nil || i < 0 || i >= len(t.Dots) {
+		return
+	}
 	npc := t.Dots[i]
 	role := npc.Role
 	if role == "" {
@@ -95,7 +106,7 @@ func (s *Server) openTalk(p *Player, t *TownState, i int) {
 	}
 	talk := &Talk{
 		TownName: t.Name, Name: npc.Name, Role: role,
-		Lines: lines,
+		Lines: lines, townID: t.ID,
 	}
 	s.talks[p.Fingerprint] = talk
 	w := s.state
@@ -130,12 +141,11 @@ func (s *Server) refreshNarrTip(store NarrStore, gen uint64, key string, authore
 	var lines []TalkLine
 	switch {
 	case err == nil:
-		if len(doc.Lines) > 0 {
-			lines = sanitizeTalkLines(doc.Lines)
-		}
-		if len(lines) == 0 && len(authored) > 0 {
-			lines = s.seedNarr(store, key, authored)
-		}
+		// A readable existing tip (even an empty/malformed one) means
+		// narration already exists for this key: NEVER seed over it.
+		// The open talk keeps its cached/authored fallback when the tip
+		// sanitizes to nothing.
+		lines = sanitizeTalkLines(doc.Lines)
 	case errors.Is(err, storage.ErrNotFound):
 		// the commit chain seeds here: an authored convo with no
 		// commits yet becomes revision 1, and every later harness edit
@@ -196,14 +206,14 @@ func (s *Server) seedNarr(store NarrStore, key string, lines []TalkLine) []TalkL
 
 	// Re-check under the serialized writer: if another commit (GM edit
 	// or seed) landed while we raced here, use it and never overwrite.
+	// An existing tip — even an empty/malformed one — is authoritative;
+	// only a clear ErrNotFound permits the seed commit.
 	var existing struct {
 		Lines []TalkLine `json:"lines"`
 	}
 	switch err := store.NarrDocByKey(ctx, key, &existing); {
 	case err == nil:
-		if clean := sanitizeTalkLines(existing.Lines); len(clean) > 0 {
-			return clean
-		}
+		return sanitizeTalkLines(existing.Lines)
 	case !errors.Is(err, storage.ErrNotFound):
 		slog.Warn("narration seed check failed", "key", key, "err", err)
 		return nil
@@ -222,23 +232,36 @@ func (s *Server) seedNarr(store NarrStore, key string, lines []TalkLine) []TalkL
 }
 
 // advanceTalk: enter advances the shown line; once the convo runs dry
-// the session closes and any final-line quest grants.
+// the session closes and any final-line quest grants. Empty/malformed
+// lines close cleanly instead of indexing len-1.
 func (s *Server) advanceTalk(p *Player) {
+	if s == nil || p == nil {
+		return
+	}
 	talk := s.talks[p.Fingerprint]
 	if talk == nil {
+		return
+	}
+	if len(talk.Lines) == 0 {
+		delete(s.talks, p.Fingerprint)
+		if s.state != nil {
+			s.state.setEvent(p.Fingerprint, fmt.Sprintf("%s nods — the talk ends", talk.Name))
+		}
 		return
 	}
 	talk.Line++
 	if talk.Line < len(talk.Lines) {
 		return // the next line shows
 	}
+	delete(s.talks, p.Fingerprint)
+	if s.state != nil {
+		s.state.setEvent(p.Fingerprint, fmt.Sprintf("%s nods — the talk ends", talk.Name))
+	}
 	// the convo ends: grant the tail quest if the last line carried one
+	// (the grant's feedback event stays the newest log line)
 	if last := talk.Lines[len(talk.Lines)-1]; last.Quest != nil {
 		s.grantQuest(p, last.Quest)
 	}
-	delete(s.talks, p.Fingerprint)
-	w := s.state
-	w.setEvent(p.Fingerprint, fmt.Sprintf("%s nods — the talk ends", talk.Name))
 }
 
 // sanitizeTalkLines is the read-path defense for authored/narrated
@@ -258,74 +281,140 @@ func sanitizeTalkLines(lines []TalkLine) []TalkLine {
 		clean.Text = text
 		if line.Quest != nil {
 			q := sanitizeQuestSpec(*line.Quest)
-			clean.Quest = &q
+			if validQuestSpec(q) {
+				clean.Quest = &q
+			} else {
+				clean.Quest = nil
+			}
 		}
 		out = append(out, clean)
 	}
 	return out
 }
 
-// sanitizeQuestSpec is the read-path defense for quest text fields.
+// sanitizeQuestSpec is the read/grant defense for quest fields: strips
+// controls/escapes, caps text, and clamps numeric bounds into the
+// approved ranges (count 1..20, rewards 0..500). Negative rewards clamp
+// to zero here; grantQuest additionally rejects raw negative rewards.
 func sanitizeQuestSpec(q QuestSpec) QuestSpec {
 	q.Title = sanitizeFreeText(q.Title, displayTextMaxRunes)
 	q.Objective = sanitizeFreeText(q.Objective, displayTextMaxRunes)
 	q.Target = sanitizeFreeText(q.Target, displayNameMaxRunes)
+	q.Count = clamp(q.Count, 1, maxQuestCount)
+	q.RewardCoins = clamp(q.RewardCoins, 0, maxQuestReward)
+	q.RewardXP = clamp(q.RewardXP, 0, maxQuestReward)
 	return q
 }
 
-// grantQuest: one active copy per title (the giver's line is the
-// source; re-talk refreshes nothing yet — slice 6's policy).
+// validQuestSpec reports whether a sanitized quest spec is grantable:
+// required title/target and a whitelisted objective ("kill" only; the
+// verbFor mapper renders it as "slay").
+func validQuestSpec(q QuestSpec) bool {
+	return q.Title != "" && q.Target != "" && q.Objective == "kill"
+}
+
+// grantQuest: one active copy per title; completed titles are refused
+// cleanly ("already complete") rather than endlessly claiming "still
+// stands"; the quest log is capped at maxQuestLog (oldest completed
+// entries pruned to make room, never active ones), and all numeric
+// bounds are enforced/clamped with raw negative rewards rejected.
 func (s *Server) grantQuest(p *Player, q *QuestSpec) {
-	if q == nil {
+	if s == nil || p == nil || q == nil {
+		return
+	}
+	if q.RewardCoins < 0 || q.RewardXP < 0 {
+		slog.Warn("quest refused: negative reward",
+			"fp", p.Fingerprint, "coins", q.RewardCoins, "xp", q.RewardXP)
 		return
 	}
 	clean := sanitizeQuestSpec(*q)
-	if clean.Title == "" || clean.Target == "" {
-		slog.Warn("quest refused: empty title or target after sanitization", "fp", p.Fingerprint)
+	if !validQuestSpec(clean) {
+		slog.Warn("quest refused: invalid title/target/objective after sanitization",
+			"fp", p.Fingerprint, "objective", clean.Objective)
 		return
 	}
 	for _, have := range p.quests {
-		if have.Title == clean.Title {
+		if have.Title != clean.Title {
+			continue
+		}
+		if have.Done {
+			if s.state != nil {
+				s.state.setEvent(p.Fingerprint, fmt.Sprintf("%q is already complete", clean.Title))
+			}
+			return
+		}
+		if s.state != nil {
 			s.state.setEvent(p.Fingerprint, fmt.Sprintf("%q still stands", clean.Title))
+		}
+		return
+	}
+	// Bound quest-log growth: prune oldest completed entries, refuse if
+	// every slot is occupied by active bounties.
+	for len(p.quests) >= maxQuestLog {
+		pruned := false
+		for i := range p.quests {
+			if p.quests[i].Done {
+				p.quests = append(p.quests[:i], p.quests[i+1:]...)
+				pruned = true
+				break
+			}
+		}
+		if !pruned {
+			if s.state != nil {
+				s.state.setEvent(p.Fingerprint, "your quest log is full — finish a bounty first")
+			}
 			return
 		}
 	}
-	need := clean.Count
-	if need < 1 {
-		need = 1
-	}
+	need := clamp(clean.Count, 1, maxQuestCount)
+	coins := clamp(clean.RewardCoins, 0, maxQuestReward)
+	xp := clamp(clean.RewardXP, 0, maxQuestReward)
 	p.quests = append(p.quests, Quest{
 		Title: clean.Title, Objective: clean.Objective, Target: clean.Target,
-		Need: need, Coins: clean.RewardCoins, XP: clean.RewardXP,
+		Need: need, Coins: coins, XP: xp,
 	})
-	s.state.setEvent(p.Fingerprint, fmt.Sprintf("%q — task accepted: %s the %s (x%d)",
-		clean.Title, verbFor(clean.Objective), clean.Target, need))
+	if s.state != nil {
+		s.state.setEvent(p.Fingerprint, fmt.Sprintf("%q — task accepted: %s the %s (x%d)",
+			clean.Title, verbFor(clean.Objective), clean.Target, need))
+	}
 	slog.Info("quest granted", "title", clean.Title, "fp", p.Fingerprint)
 }
 
 // questKill: one kill of a named enemy group jumps every matching
-// bounty's progress by one; the last one pays out.
+// bounty's progress by one; the last one pays out (clamped rewards,
+// once per quest — Done quests never pay again).
 func (s *Server) questKill(p *Player, enemyName string) {
+	if s == nil || p == nil {
+		return
+	}
 	w := s.state
 	for i := range p.quests {
 		q := &p.quests[i]
 		if q.Done || q.Target != enemyName {
 			continue
 		}
-		q.Done = q.Have+1 >= q.Need
+		need := clamp(q.Need, 1, maxQuestCount)
 		q.Have++
+		q.Done = q.Have >= need
 		if !q.Done {
-			w.setEvent(p.Fingerprint, fmt.Sprintf("%s: %d/%d", q.Title, q.Have, q.Need))
+			if w != nil {
+				w.setEvent(p.Fingerprint, fmt.Sprintf("%s: %d/%d", q.Title, q.Have, need))
+			}
 			continue
 		}
-		p.Coins += q.Coins
-		p.XP += q.XP
+		coins := clamp(q.Coins, 0, maxQuestReward)
+		xp := clamp(q.XP, 0, maxQuestReward)
+		q.Coins, q.XP = coins, xp
+		p.Coins += coins
+		p.XP += xp
 		var events []string
-		p.checkLevel(w.rnd, &events)
-		for _, e := range events {
-			w.setEvent(p.Fingerprint, e)
+		if w != nil {
+			p.checkLevel(w.rnd, &events)
+			for _, e := range events {
+				w.setEvent(p.Fingerprint, e)
+			}
+			w.setEvent(p.Fingerprint, fmt.Sprintf("%s COMPLETE — %d coins, %d xp", q.Title, coins, xp))
 		}
-		w.setEvent(p.Fingerprint, fmt.Sprintf("%s COMPLETE — %d coins, %d xp", q.Title, q.Coins, q.XP))
 		s.gmNote("quest", fmt.Sprintf("%s completed %q", p.Name, q.Title))
 		slog.Info("quest completed", "title", q.Title, "fp", p.Fingerprint)
 	}
@@ -334,7 +423,7 @@ func (s *Server) questKill(p *Player, enemyName string) {
 // talkLines looks the roster entry's authored convo up in the town's
 // per-NPC map (populated by buildTown from the row's NPC payload).
 func (t *TownState) talkLines(i int) []TalkLine {
-	if t.NPCConvo == nil || i >= len(t.Dots) {
+	if t == nil || t.NPCConvo == nil || i < 0 || i >= len(t.Dots) {
 		return nil
 	}
 	return t.NPCConvo[t.Dots[i].Name]

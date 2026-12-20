@@ -2,6 +2,7 @@ package game
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
@@ -189,5 +190,353 @@ func TestInnkeepBumpBuysTheStay(t *testing.T) {
 	}
 	if s.stays["fp"] != nil {
 		t.Fatal("a villager cannot take your coin for a bed")
+	}
+}
+
+// --- WP-16 stay correctness regressions ---------------------------------------
+
+func newStayTestTown(t *testing.T, payload string) (*Server, *Player, *TownState) {
+	t.Helper()
+	s := NewServerWorld(WorldSpec{Name: "cradlehold", Seed: 20260909, WW: WorldW, WH: WorldH})
+	s.Join("fp", "guest")
+	p := s.players["fp"]
+	row := storage.WorldObject{
+		ID: 7, Kind: storage.ObjectVillage, Name: "cradlehold",
+		HomeX: 50, HomeY: 12, Radius: 4,
+		Payload: json.RawMessage(payload),
+	}
+	s.registerTown(row)
+	s.enterTown(p, 7)
+	tc := s.townOrBuild(7)
+	if tc == nil {
+		t.Fatal("stay fixture town did not build")
+	}
+	return s, p, tc
+}
+
+func innkeepIndex(t *testing.T, tc *TownState) int {
+	t.Helper()
+	for i, d := range tc.Dots {
+		if d.Role == "innkeep" {
+			return i
+		}
+	}
+	t.Fatalf("fixture town has no innkeep: %+v", tc.Dots)
+	return -1
+}
+
+func TestStayAcceptCommandUsesOfferCostOnce(t *testing.T) {
+	s, p, tc := newStayTestTown(t, `{"stay_cost":12,"npcs":[
+		{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+	inn := innkeepIndex(t, tc)
+	if tc.StayCost != 12 {
+		t.Fatalf("authored stay cost not parsed: %d", tc.StayCost)
+	}
+	s.offerStay(p, tc, inn)
+	off := s.stayOffers["fp"]
+	if off == nil || off.Cost != 12 {
+		t.Fatalf("offer should carry town cost 12: %+v", off)
+	}
+	p.Coins = 20
+	res := s.Command("fp", "stay-accept", 0)
+	if p.Coins != 8 {
+		t.Fatalf("accept should charge offer cost 12 once: coins=%d", p.Coins)
+	}
+	if res.Stay == nil || res.Stay.Offer || res.Stay.Cost != 12 {
+		t.Fatalf("running stay mirror wrong: %+v", res.Stay)
+	}
+	if s.stayOffers["fp"] != nil {
+		t.Fatal("offer must be consumed by accept")
+	}
+	if s.stays["fp"] == nil {
+		t.Fatal("paid sleep missing")
+	}
+	// double Command accept: no second charge, paid sleep preserved.
+	s.Command("fp", "stay-accept", 0)
+	if p.Coins != 8 {
+		t.Fatalf("double Command accept charged again: %d", p.Coins)
+	}
+	if s.stays["fp"] == nil {
+		t.Fatal("double accept lost the paid sleep")
+	}
+	// stale direct pointer accept: no charge, no overwrite.
+	s.acceptStay(p, off)
+	if p.Coins != 8 || s.stays["fp"] == nil {
+		t.Fatalf("stale direct accept changed state: coins=%d stay=%v", p.Coins, s.stays["fp"] != nil)
+	}
+}
+
+func TestStayAcceptRejectsInsufficientStaleAndMismatched(t *testing.T) {
+	t.Run("insufficient", func(t *testing.T) {
+		s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+		s.offerStay(p, tc, innkeepIndex(t, tc))
+		p.Coins = 3
+		s.Command("fp", "stay-accept", 0)
+		if p.Coins != 3 {
+			t.Fatalf("insufficient accept charged coins: %d", p.Coins)
+		}
+		if s.stays["fp"] != nil {
+			t.Fatal("insufficient accept started a stay")
+		}
+		if s.stayOffers["fp"] != nil {
+			t.Fatal("insufficient accept left offer open")
+		}
+		if ev := lastEventFor(s, "fp"); !strings.Contains(ev, "short") || !strings.Contains(ev, "5") {
+			t.Fatalf("insufficient event missing price/short: %q", ev)
+		}
+	})
+
+	t.Run("stale pointer preserves newer offer", func(t *testing.T) {
+		s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+		inn := innkeepIndex(t, tc)
+		s.offerStay(p, tc, inn)
+		stale := s.stayOffers["fp"]
+		s.offerStay(p, tc, inn)
+		cur := s.stayOffers["fp"]
+		if stale == nil || cur == nil || stale == cur {
+			t.Fatal("fixture did not mint a fresh offer")
+		}
+		p.Coins = 20
+		s.acceptStay(p, stale)
+		if p.Coins != 20 || s.stays["fp"] != nil {
+			t.Fatalf("stale accept charged/started: coins=%d stay=%v", p.Coins, s.stays["fp"] != nil)
+		}
+		if s.stayOffers["fp"] != cur {
+			t.Fatal("stale pointer cancelled the current live offer")
+		}
+		if ev := lastEventFor(s, "fp"); !strings.Contains(ev, "passed") {
+			t.Fatalf("stale offer event wrong: %q", ev)
+		}
+	})
+
+	t.Run("left town", func(t *testing.T) {
+		s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+		s.offerStay(p, tc, innkeepIndex(t, tc))
+		s.playersMu.Lock()
+		p.X, p.Y = p.townRef.ReturnX, p.townRef.ReturnY
+		p.townRef = nil
+		s.playersMu.Unlock()
+		p.Coins = 20
+		s.Command("fp", "stay-accept", 0)
+		if p.Coins != 20 || s.stays["fp"] != nil || s.stayOffers["fp"] != nil {
+			t.Fatalf("left-town accept changed state: coins=%d stay=%v offer=%v",
+				p.Coins, s.stays["fp"] != nil, s.stayOffers["fp"] != nil)
+		}
+	})
+
+	t.Run("wrong town and wrong name", func(t *testing.T) {
+		s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+		otherRow := storage.WorldObject{
+			ID: 8, Kind: storage.ObjectVillage, Name: "otherhold",
+			HomeX: 44, HomeY: 12, Radius: 4,
+			Payload: json.RawMessage(`{"npcs":[{"type":"innkeep","name":"Other","x":3,"y":2}]}`),
+		}
+		s.registerTown(otherRow)
+		other := s.townOrBuild(8)
+		s.offerStay(p, other, innkeepIndex(t, other))
+		p.Coins = 20
+		s.Command("fp", "stay-accept", 0)
+		if p.Coins != 20 || s.stays["fp"] != nil || s.stayOffers["fp"] != nil {
+			t.Fatalf("wrong-town accept changed state: coins=%d stay=%v offer=%v",
+				p.Coins, s.stays["fp"] != nil, s.stayOffers["fp"] != nil)
+		}
+		// current offer with mismatched town name rejects too.
+		s.offerStay(p, tc, innkeepIndex(t, tc))
+		s.stayOffers["fp"].TownName = "elsewhere"
+		s.Command("fp", "stay-accept", 0)
+		if p.Coins != 20 || s.stays["fp"] != nil || s.stayOffers["fp"] != nil {
+			t.Fatalf("mismatched offer accepted: coins=%d stay=%v offer=%v",
+				p.Coins, s.stays["fp"] != nil, s.stayOffers["fp"] != nil)
+		}
+	})
+}
+
+func TestStayStageUsesPerStayTicksNotGlobalBoundary(t *testing.T) {
+	s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+	// Advance the global tick counter to 3 (one tick before boundary 4).
+	for i := 0; i < 3; i++ {
+		s.tick(i)
+	}
+	s.offerStay(p, tc, innkeepIndex(t, tc))
+	s.Command("fp", "stay-accept", 0)
+	stay := s.stays["fp"]
+	if stay == nil {
+		t.Fatal("stay did not start")
+	}
+	// The next global tick (w.ticks = 4) must NOT advance a stage yet.
+	s.tick(0)
+	if stay.Stage != 0 || stay.Ticked != 1 {
+		t.Fatalf("stay advanced on global tick boundary: stage=%d ticked=%d", stay.Stage, stay.Ticked)
+	}
+	for i := 0; i < 3; i++ {
+		s.tick(i)
+	}
+	if stay.Stage != 1 || stay.Ticked != 0 {
+		t.Fatalf("stay stage after 4 own ticks: stage=%d ticked=%d", stay.Stage, stay.Ticked)
+	}
+}
+
+func TestStayCancelCommandClearsOfferAndStay(t *testing.T) {
+	s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+	inn := innkeepIndex(t, tc)
+	s.offerStay(p, tc, inn)
+	p.Coins = 20
+	s.Command("fp", "stay-cancel", 0)
+	if s.stayOffers["fp"] != nil || s.stays["fp"] != nil || p.Coins != 20 {
+		t.Fatalf("cancel of offer wrong: offer=%v stay=%v coins=%d",
+			s.stayOffers["fp"] != nil, s.stays["fp"] != nil, p.Coins)
+	}
+	s.offerStay(p, tc, inn)
+	s.Command("fp", "stay-accept", 0)
+	if s.stays["fp"] == nil || p.Coins != 15 {
+		t.Fatalf("accept before cancel failed: stay=%v coins=%d", s.stays["fp"] != nil, p.Coins)
+	}
+	p.HP, p.MaxHP, p.Mana, p.MaxMana = 3, 40, 1, 20
+	s.Command("fp", "stay-cancel", 0)
+	if s.stays["fp"] != nil || s.stayOffers["fp"] != nil {
+		t.Fatal("cancel command left stay/offer state")
+	}
+	if p.Coins != 15 || p.HP != 3 || p.Mana != 1 {
+		t.Fatalf("cancel changed coins/healed: coins=%d hp=%d mana=%d", p.Coins, p.HP, p.Mana)
+	}
+}
+
+func TestStayGatingBlocksCommandsAndMovement(t *testing.T) {
+	s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+	inn := innkeepIndex(t, tc)
+	p.Coins = 30
+	p.Inventory = map[string]int{"potion:dark": 1}
+
+	// Offer active: buy/use/close/attack/talk blocked, walking away clears.
+	s.offerStay(p, tc, inn)
+	beforeCoins, beforeInv := p.Coins, p.Inventory["potion:dark"]
+	for _, cmd := range []string{"buy", "use", "close", "attack", "talk-advance", "talk-close"} {
+		res := s.Command("fp", cmd, 1)
+		if len(res.Events) == 0 || !strings.Contains(strings.Join(res.Events, " "), "innkeeper waits") {
+			t.Fatalf("offer should block %s: %v", cmd, res.Events)
+		}
+	}
+	if p.Coins != beforeCoins || p.Inventory["potion:dark"] != beforeInv {
+		t.Fatalf("offer gating leaked buy/use: coins=%d inv=%d", p.Coins, p.Inventory["potion:dark"])
+	}
+	if s.stayOffers["fp"] == nil {
+		t.Fatal("blocked commands consumed the standing offer")
+	}
+	startX, startY := p.X, p.Y
+	if _, ok := s.Move("fp", 1, 0); !ok {
+		t.Fatal("walking away from offer failed")
+	}
+	if p.X == startX && p.Y == startY {
+		t.Fatal("walking away from offer did not move")
+	}
+	if s.stayOffers["fp"] != nil {
+		t.Fatal("walking away did not clear offer")
+	}
+
+	// Active sleep: commands + movement/interact blocked; paid sleep intact.
+	s.offerStay(p, tc, inn)
+	s.Command("fp", "stay-accept", 0)
+	if s.stays["fp"] == nil || p.Coins != 25 {
+		t.Fatalf("sleep fixture failed: stay=%v coins=%d", s.stays["fp"] != nil, p.Coins)
+	}
+	sleepX, sleepY := p.X, p.Y
+	for _, cmd := range []string{"buy", "use", "close", "attack", "talk-advance", "talk-close"} {
+		res := s.Command("fp", cmd, 1)
+		if len(res.Events) == 0 || !strings.Contains(strings.Join(res.Events, " "), "mid-sleep") {
+			t.Fatalf("sleep should block %s: %v", cmd, res.Events)
+		}
+	}
+	if p.Coins != 25 || p.Inventory["potion:dark"] != 1 {
+		t.Fatalf("sleep gating changed coins/inventory: coins=%d inv=%d", p.Coins, p.Inventory["potion:dark"])
+	}
+	if _, ok := s.Move("fp", 0, 1); !ok {
+		t.Fatal("sleep-pinned move returned ok=false")
+	}
+	if p.X != sleepX || p.Y != sleepY {
+		t.Fatalf("sleep pin failed: (%d,%d) -> (%d,%d)", sleepX, sleepY, p.X, p.Y)
+	}
+	s.Interact("fp", 0, 1)
+	if p.X != sleepX || p.Y != sleepY {
+		t.Fatalf("sleep Interact pin failed: (%d,%d) -> (%d,%d)", sleepX, sleepY, p.X, p.Y)
+	}
+	if s.stays["fp"] == nil {
+		t.Fatal("gated commands consumed the paid sleep")
+	}
+}
+
+func TestStayMidSleepTownRemovalDoesNotHeal(t *testing.T) {
+	t.Run("town row vanished", func(t *testing.T) {
+		s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+		s.offerStay(p, tc, innkeepIndex(t, tc))
+		p.Coins = 20
+		p.HP, p.MaxHP, p.Mana, p.MaxMana = 3, 40, 1, 20
+		s.Command("fp", "stay-accept", 0)
+		if s.stays["fp"] == nil {
+			t.Fatal("stay did not start")
+		}
+		s.playersMu.Lock()
+		delete(s.townRows, 7)
+		delete(s.towns, 7)
+		s.playersMu.Unlock()
+		for i := 0; i < 25; i++ {
+			s.tick(i)
+		}
+		if p.HP >= p.MaxHP || p.Mana >= p.MaxMana {
+			t.Fatalf("vanished town still healed: hp=%d/%d mana=%d/%d", p.HP, p.MaxHP, p.Mana, p.MaxMana)
+		}
+		if s.stays["fp"] != nil {
+			t.Fatal("vanished-town stay not cleaned")
+		}
+		if ev := lastEventFor(s, "fp"); !strings.Contains(ev, "inn is gone") {
+			t.Fatalf("missing vanished-inn event: %q", ev)
+		}
+	})
+
+	t.Run("refresh removes innkeeper", func(t *testing.T) {
+		s, p, tc := newStayTestTown(t, `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`)
+		s.offerStay(p, tc, innkeepIndex(t, tc))
+		p.Coins = 20
+		p.HP, p.MaxHP, p.Mana, p.MaxMana = 3, 40, 1, 20
+		s.Command("fp", "stay-accept", 0)
+		fresh := storage.WorldObject{
+			ID: 7, Kind: storage.ObjectVillage, Name: "cradlehold",
+			HomeX: 50, HomeY: 12, Radius: 4,
+			Payload: json.RawMessage(`{"npcs":[{"type":"villager","name":"Rosie","x":3,"y":2}]}`),
+		}
+		s.registerTown(fresh)
+		if s.stays["fp"] != nil {
+			t.Fatal("refresh with removed innkeep left sleep active")
+		}
+		for i := 0; i < 25; i++ {
+			s.tick(i)
+		}
+		if p.HP >= p.MaxHP || p.Mana >= p.MaxMana {
+			t.Fatalf("removed innkeep still healed: hp=%d/%d mana=%d/%d", p.HP, p.MaxHP, p.Mana, p.MaxMana)
+		}
+	})
+}
+
+func TestTownStayCostParsingAndOfferUse(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    int
+	}{
+		{"default", `{"npcs":[]}`, stayCost},
+		{"authored", `{"stay_cost":17,"npcs":[]}`, 17},
+		{"zero", `{"stay_cost":0,"npcs":[]}`, 0},
+		{"negative", `{"stay_cost":-9,"npcs":[]}`, stayCost},
+		{"huge", `{"stay_cost":999999,"npcs":[]}`, maxStayCost},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			town := buildTown(storage.WorldObject{
+				ID: 71, Kind: storage.ObjectVillage, Name: "costhold", Radius: 4,
+				Payload: json.RawMessage(tc.payload),
+			})
+			if town.StayCost != tc.want {
+				t.Fatalf("StayCost = %d, want %d", town.StayCost, tc.want)
+			}
+		})
 	}
 }

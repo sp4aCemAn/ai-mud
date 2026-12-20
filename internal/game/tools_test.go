@@ -784,3 +784,247 @@ func TestVillageItemValidationToolWrite(t *testing.T) {
 		t.Fatalf("rejected village item still persisted a row: %+v", fs.rows)
 	}
 }
+
+// --- WP-16 tools.go validation/lifecycle hunks --------------------------------
+
+func TestVillageToolValidationRosterAndQuestBounds(t *testing.T) {
+	type npcMap = map[string]any
+	payloadWithNPCs := func(npcs []npcMap) json.RawMessage {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"npcs": npcs})
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		return raw
+	}
+	questNpc := func(name string, q map[string]any) npcMap {
+		return npcMap{
+			"type": "villager", "name": name, "x": 3, "y": 2,
+			"convo": []map[string]any{{"text": "a task", "quest": q}},
+		}
+	}
+	validQuest := func() map[string]any {
+		return map[string]any{
+			"title": "lamps", "objective": "kill", "target": "wights",
+			"count": 1, "reward_coins": 0, "reward_xp": 0,
+		}
+	}
+	// Boundary-valid roster (32 unique) and boundary-valid quest (count 20,
+	// reward 500 each) must pass.
+	boundaryNPCs := make([]npcMap, 0, maxTownNPCs)
+	for i := 0; i < maxTownNPCs; i++ {
+		boundaryNPCs = append(boundaryNPCs, npcMap{
+			"type": "villager", "name": fmt.Sprintf("Folk %02d", i), "x": 2, "y": 2,
+		})
+	}
+	if err := validateVillageData("bounds", payloadWithNPCs(boundaryNPCs)); err != nil {
+		t.Fatalf("boundary 32-npc village rejected: %v", err)
+	}
+	maxQ := validQuest()
+	maxQ["count"] = maxQuestCount
+	maxQ["reward_coins"] = maxQuestReward
+	maxQ["reward_xp"] = maxQuestReward
+	if err := validateVillageData("bounds", payloadWithNPCs([]npcMap{questNpc("Rosie", maxQ)})); err != nil {
+		t.Fatalf("boundary max quest rejected: %v", err)
+	}
+
+	overNPCs := append(append([]npcMap{}, boundaryNPCs...), npcMap{
+		"type": "villager", "name": "Overflow", "x": 2, "y": 2,
+	})
+	bad := []struct {
+		name    string
+		payload json.RawMessage
+	}{
+		{"over_32_npcs", payloadWithNPCs(overNPCs)},
+		{"duplicate_npc_names", payloadWithNPCs([]npcMap{
+			{"type": "villager", "name": "Rosie", "x": 2, "y": 2},
+			{"type": "villager", "name": "  Rosie  ", "x": 3, "y": 2},
+		})},
+		{"bad_objective", payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+			q := validQuest()
+			q["objective"] = "dance"
+			return q
+		}())})},
+		{"empty_objective", payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+			q := validQuest()
+			q["objective"] = " "
+			return q
+		}())})},
+		{"count_zero", payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+			q := validQuest()
+			q["count"] = 0
+			return q
+		}())})},
+		{"count_over", payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+			q := validQuest()
+			q["count"] = maxQuestCount + 1
+			return q
+		}())})},
+		{"coins_negative", payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+			q := validQuest()
+			q["reward_coins"] = -1
+			return q
+		}())})},
+		{"coins_over", payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+			q := validQuest()
+			q["reward_coins"] = maxQuestReward + 1
+			return q
+		}())})},
+		{"xp_negative", payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+			q := validQuest()
+			q["reward_xp"] = -1
+			return q
+		}())})},
+		{"xp_over", payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+			q := validQuest()
+			q["reward_xp"] = maxQuestReward + 1
+			return q
+		}())})},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateVillageData("bounds", tc.payload); err == nil {
+				t.Fatalf("validateVillageData accepted %s", tc.name)
+			}
+		})
+	}
+
+	// The same bounds reject at PlaceObject time without persisting a row.
+	s := NewServerWorld(WorldSpec{Name: "bounds", Seed: 20260909, WW: WorldW, WH: WorldH})
+	fs := newFakeStore(5)
+	s.AttachWorldStore(fs, 5)
+	x, y := 30, 6
+	badPayload := payloadWithNPCs([]npcMap{questNpc("Rosie", func() map[string]any {
+		q := validQuest()
+		q["reward_coins"] = maxQuestReward + 1
+		return q
+	}())})
+	if _, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectVillage, Name: "bounds", X: &x, Y: &y, Radius: 4, Data: badPayload,
+	}); err == nil {
+		t.Fatal("PlaceObject accepted out-of-bounds quest reward")
+	}
+	if len(fs.rows) != 0 {
+		t.Fatalf("rejected quest village persisted a row: %+v", fs.rows)
+	}
+}
+
+func TestVillageOnVillageAnchorRejected(t *testing.T) {
+	s := NewServerWorld(WorldSpec{Name: "anchors", Seed: 20260909, WW: WorldW, WH: WorldH})
+	s.DebugFlattenWorld()
+	sum := s.WorldSummary("")
+	x, y := sum.SpawnX+5, sum.SpawnY
+	first, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectVillage, Name: "firsthold", X: &x, Y: &y, Radius: 4,
+		Data: json.RawMessage(`{"npcs":[]}`),
+	})
+	if err != nil {
+		t.Fatalf("place first village: %v", err)
+	}
+	if _, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectVillage, Name: "secondhold", X: &x, Y: &y, Radius: 4,
+		Data: json.RawMessage(`{"npcs":[]}`),
+	}); err == nil {
+		t.Fatal("village-on-village anchor must be rejected")
+	} else if !strings.Contains(err.Error(), "claims") {
+		t.Fatalf("village anchor rejection text unexpected: %v", err)
+	}
+	// Hostile placement on the claimed town door stays rejected with the
+	// existing compatible error text.
+	if _, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectEnemyGroup, Name: "door squatter", X: &x, Y: &y,
+		Data: json.RawMessage(`{"count":1,"level":1}`),
+	}); err == nil {
+		t.Fatal("hostile anchor on claimed town door must be rejected")
+	} else if !strings.Contains(err.Error(), "town door claims that tile") {
+		t.Fatalf("door rejection text changed: %v", err)
+	}
+	if len(s.Objects()) != 1 {
+		t.Fatalf("rejected duplicate village left authored rows: %+v", s.Objects())
+	}
+	if got := s.townAt(x, y); got != first.ID {
+		t.Fatalf("claimed anchor resolves to %d, want %d", got, first.ID)
+	}
+	// Anchorless village placement retries away from existing anchors.
+	third, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectVillage, Name: "thirdhold", Radius: 4,
+		Data: json.RawMessage(`{"npcs":[]}`),
+	})
+	if err != nil {
+		t.Fatalf("anchorless village after existing town failed: %v", err)
+	}
+	if third.X == x && third.Y == y {
+		t.Fatalf("anchorless village collided with existing anchor (%d,%d)", x, y)
+	}
+}
+
+func TestVillageKindTransitionCleansTownState(t *testing.T) {
+	s := NewServerWorld(WorldSpec{Name: "transition", Seed: 20260909, WW: WorldW, WH: WorldH})
+	s.DebugFlattenWorld()
+	s.Join("fp", "guest")
+	p := s.players["fp"]
+	row := storage.WorldObject{
+		ID: 7, Kind: storage.ObjectVillage, Name: "formerhold",
+		HomeX: 25, HomeY: 6, Radius: 4,
+		Payload: json.RawMessage(`{
+			"items":[{"id":"formerhold:embercask","name":"ember cask","desc":"warm",
+			          "price":3,"kind":"potion","effect":"hp:+8","inv":"former casks"}],
+			"npcs":[
+				{"type":"innkeep","name":"Dunna","x":3,"y":2},
+				{"type":"storekeep","name":"Vex","x":4,"y":3,"wares":["formerhold:embercask"]},
+				{"type":"villager","name":"Rosie","x":6,"y":3}
+			]}`),
+	}
+	s.registerTown(row)
+	tc := s.townOrBuild(7)
+	if _, ok := s.itemRegistry().spec("formerhold:embercask"); !ok {
+		t.Fatal("fixture local item not registered")
+	}
+	s.enterTown(p, 7)
+	shopIdx, innIdx := -1, -1
+	for i, d := range tc.Dots {
+		if d.Name == "Vex" {
+			shopIdx = i
+		}
+		if d.Name == "Dunna" {
+			innIdx = i
+		}
+	}
+	s.offerStay(p, tc, innIdx)
+	s.openStore(p, townStoreKey(7, "Vex"), s.tshopFor(tc, shopIdx))
+	if s.stores[townStoreKey(7, "Vex")] == nil || s.storeOf["fp"] == "" || s.stayOffers["fp"] == nil {
+		t.Fatal("fixture town-bound state not mounted")
+	}
+	newRow := row
+	newRow.Kind = storage.ObjectMerchant
+	newRow.Name = "formerhold peddler"
+	s.playersMu.Lock()
+	s.commitUpdatedLocked(newRow, row)
+	s.playersMu.Unlock()
+
+	if _, ok := s.townRows[7]; ok {
+		t.Fatal("kind transition left townRows entry")
+	}
+	if _, ok := s.towns[7]; ok {
+		t.Fatal("kind transition left warm TownState")
+	}
+	if _, ok := s.itemRegistry().spec("formerhold:embercask"); ok {
+		t.Fatal("kind transition left town-local item registered")
+	}
+	for k := range s.stores {
+		if strings.HasPrefix(k, "town:7:") {
+			t.Fatalf("kind transition left store %q", k)
+		}
+	}
+	if len(s.storeOf) != 0 || len(s.talks) != 0 || len(s.stays) != 0 || len(s.stayOffers) != 0 {
+		t.Fatalf("kind transition left town overlays: storeOf=%v talks=%v stays=%v offers=%v",
+			s.storeOf, s.talks, s.stays, s.stayOffers)
+	}
+	got, ok := s.State("fp")
+	if !ok {
+		t.Fatal("player vanished during kind transition")
+	}
+	if got.townRef != nil {
+		t.Fatalf("player townRef survived kind transition: %+v", got.townRef)
+	}
+}
