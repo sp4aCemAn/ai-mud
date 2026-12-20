@@ -28,11 +28,15 @@ import (
 	"github.com/sp4aceman/ai-mud/internal/httpapi"
 )
 
+// testAdminToken is a fixed test-only bearer token for the standalone stack.
+const testAdminToken = "smoke-test-admin-token"
+
 // Env hands each smoke a prebuilt client against a live server.
 type Env struct {
 	t      *testing.T
 	base   string
 	client *http.Client
+	token  string
 }
 
 // NewEnv builds a runner against a live base URL. Calls t.Skip when
@@ -54,7 +58,7 @@ func New(t *testing.T) Env {
 	if err := ping(base); err != nil {
 		t.Skipf("live server not reachable at %s: %v", base, err)
 	}
-	return Env{t: t, base: base, client: &http.Client{Timeout: 10 * time.Second}}
+	return Env{t: t, base: base, client: &http.Client{Timeout: 10 * time.Second}, token: os.Getenv("AIMUD_ADMIN_TOKEN")}
 }
 
 // ping waits briefly for /healthz (the smoke may race a fresh deploy).
@@ -119,6 +123,9 @@ func (e Env) raw(method, path string, body any, out any) int {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if e.token != "" {
+		req.Header.Set("Authorization", "Bearer "+e.token)
+	}
 	res, err := e.client.Do(req)
 	if err != nil {
 		e.t.Fatalf("%s %s: %v", method, path, err)
@@ -152,9 +159,12 @@ func SpinStandalone(t *testing.T) Env {
 	if err != nil {
 		t.Fatalf("standalone listener: %v", err)
 	}
-	srv := &http.Server{Handler: httpapi.NewRouter(gs), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{
+		Handler:           httpapi.NewRouterWithConfig(gs, httpapi.Config{AdminToken: testAdminToken}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 
-	return Env{t: t, base: "http://" + ln.Addr().String(), client: &http.Client{Timeout: 10 * time.Second}}
+	return Env{t: t, base: "http://" + ln.Addr().String(), client: &http.Client{Timeout: 10 * time.Second}, token: testAdminToken}
 }
