@@ -1,10 +1,11 @@
 package game
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"log/slog"
-	"time"
+
+	"github.com/sp4aceman/ai-mud/internal/storage"
 )
 
 // Slice 3: NPC conversations. Bumping a town NPC opens a talk session
@@ -45,8 +46,19 @@ func cannedConvo(role, npc, town string) []TalkLine {
 	return lines
 }
 
+// narrWaiter is one open talk waiting for the in-flight narration tip
+// read for its key. Guarded by playersMu.
+type narrWaiter struct {
+	fp   string
+	talk *Talk
+}
+
 // openTalk materializes the NPC's conversation: the narration commit
-// tip → the authored row payload → the canned pool.
+// tip → the authored row payload → the canned pool. Assumes playersMu
+// is held. Storage reads/seeds are dispatched to refreshNarrTip and run
+// OFF-LOCK with a bounded context; the talk opens immediately with the
+// cached tip or authored/canned fallback and hydrates in place when the
+// refresh lands.
 func (s *Server) openTalk(p *Player, t *TownState, i int) {
 	npc := t.Dots[i]
 	role := npc.Role
@@ -55,57 +67,158 @@ func (s *Server) openTalk(p *Player, t *TownState, i int) {
 	}
 	var lines []TalkLine
 
-	// 1: the narration commit chain (the GM's newest committed edit)
 	sk := narrKey(s.worldID(), t.ID, npc.Name)
-	if s.narr != nil {
-		var doc struct {
-			Lines []TalkLine `json:"lines"`
+	narrStore := s.narr
+	narrGen := s.narrGen
+	var authored []TalkLine
+	if narrStore != nil {
+		// 1: cached narration tip (kept fresh by async revalidation)
+		if cached := s.narrCache[sk]; len(cached) > 0 {
+			lines = sanitizeTalkLines(cached)
 		}
-		if err := s.narr.NarrDocByKey(context.Background(), sk, &doc); err == nil && len(doc.Lines) > 0 {
-			lines = sanitizeTalkLines(doc.Lines)
+		// 2: the authored row payload's npc convo entries
+		if len(lines) == 0 {
+			authored = sanitizeTalkLines(t.talkLines(i))
+			lines = authored
 		}
-	}
-	// 2: the authored row payload's npc convo entries
-	if len(lines) == 0 {
+	} else {
 		lines = sanitizeTalkLines(t.talkLines(i))
-		// the commit chain seeds here: an authored convo with no
-		// commits yet becomes revision 1, and every later harness edit
-		// builds on top (restart replays the chain, nothing goes hot)
-		if len(lines) > 0 && s.narr != nil {
-			s.seedNarr(sk, lines)
-		}
 	}
 	// 3: the canned pool
 	if len(lines) == 0 {
 		lines = cannedConvo(role, npc.Name, t.Name)
 	}
+	lines = append([]TalkLine(nil), lines...)
 
 	if s.talks == nil {
 		s.talks = make(map[string]*Talk)
 	}
-	s.talks[p.Fingerprint] = &Talk{
+	talk := &Talk{
 		TownName: t.Name, Name: npc.Name, Role: role,
 		Lines: lines,
 	}
+	s.talks[p.Fingerprint] = talk
 	w := s.state
 	w.setEvent(p.Fingerprint, fmt.Sprintf("%s looks at you — [enter] to listen", npc.Name))
+
+	if narrStore != nil {
+		if s.narrWaiters == nil {
+			s.narrWaiters = make(map[string][]narrWaiter)
+		}
+		if s.narrLoading == nil {
+			s.narrLoading = make(map[string]bool)
+		}
+		s.narrWaiters[sk] = append(s.narrWaiters[sk], narrWaiter{fp: p.Fingerprint, talk: talk})
+		if !s.narrLoading[sk] {
+			s.narrLoading[sk] = true
+			seedLines := append([]TalkLine(nil), authored...)
+			go s.refreshNarrTip(narrStore, narrGen, sk, seedLines)
+		}
+	}
+}
+
+// refreshNarrTip reads the narration commit tip and, only on a clear
+// not-found/empty tip, commits the authored payload as the seed. Runs
+// without playersMu; all storage calls are bounded by ioContext.
+func (s *Server) refreshNarrTip(store NarrStore, gen uint64, key string, authored []TalkLine) {
+	ctx, cancel := s.ioContext()
+	defer cancel()
+	var doc struct {
+		Lines []TalkLine `json:"lines"`
+	}
+	err := store.NarrDocByKey(ctx, key, &doc)
+	var lines []TalkLine
+	switch {
+	case err == nil:
+		if len(doc.Lines) > 0 {
+			lines = sanitizeTalkLines(doc.Lines)
+		}
+		if len(lines) == 0 && len(authored) > 0 {
+			lines = s.seedNarr(store, key, authored)
+		}
+	case errors.Is(err, storage.ErrNotFound):
+		// the commit chain seeds here: an authored convo with no
+		// commits yet becomes revision 1, and every later harness edit
+		// builds on top (restart replays the chain, nothing goes hot)
+		if len(authored) > 0 {
+			lines = s.seedNarr(store, key, authored)
+		}
+	default:
+		// transient read error: keep cached/authored fallback and never
+		// seed over a narration tip that may already exist.
+		slog.Warn("narration tip read failed", "key", key, "err", err)
+	}
+	s.finishNarrRefresh(gen, key, lines)
+}
+
+// finishNarrRefresh publishes a fetched narration tip into the cache
+// and hydrates still-open talks at line 0. Takes playersMu. Hydration
+// replaces the map entry with a fresh Talk copy rather than mutating a
+// *Talk that a caller/Result may already hold (WP-12 deep-copies
+// Results; until then this keeps returned pointers immutable).
+func (s *Server) finishNarrRefresh(gen uint64, key string, lines []TalkLine) {
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	if s.narrGen != gen {
+		return // the narration store was swapped while this read ran
+	}
+	delete(s.narrLoading, key)
+	waiters := s.narrWaiters[key]
+	delete(s.narrWaiters, key)
+	if len(lines) == 0 {
+		return
+	}
+	if s.narrCache == nil {
+		s.narrCache = make(map[string][]TalkLine)
+	}
+	s.narrCache[key] = append([]TalkLine(nil), lines...)
+	for _, w := range waiters {
+		if w.talk != nil && s.talks[w.fp] == w.talk && w.talk.Line == 0 {
+			updated := *w.talk
+			updated.Lines = append([]TalkLine(nil), lines...)
+			s.talks[w.fp] = &updated
+		}
+	}
 }
 
 // seedNarr commits revision 1 from an authored convo (best-effort:
 // a committed ply is only a seed; the fallback chain already has the
-// row's payload so failure changes nothing live).
-func (s *Server) seedNarr(key string, lines []TalkLine) {
-	ctx, done := context.WithTimeout(context.Background(), 2*time.Second)
-	defer done()
+// row's payload so failure changes nothing live). Runs without
+// playersMu; narrWriteMu serializes the re-check + commit so in-process
+// seeds cannot overwrite a tip that landed between the initial read and
+// the seed. (Residual multi-process check-vs-commit gap is deferred to
+// WP-16's narration seed policy.)
+func (s *Server) seedNarr(store NarrStore, key string, lines []TalkLine) []TalkLine {
+	s.narrWriteMu.Lock()
+	defer s.narrWriteMu.Unlock()
+	ctx, cancel := s.ioContext()
+	defer cancel()
+
+	// Re-check under the serialized writer: if another commit (GM edit
+	// or seed) landed while we raced here, use it and never overwrite.
+	var existing struct {
+		Lines []TalkLine `json:"lines"`
+	}
+	switch err := store.NarrDocByKey(ctx, key, &existing); {
+	case err == nil:
+		if clean := sanitizeTalkLines(existing.Lines); len(clean) > 0 {
+			return clean
+		}
+	case !errors.Is(err, storage.ErrNotFound):
+		slog.Warn("narration seed check failed", "key", key, "err", err)
+		return nil
+	}
+
 	var doc struct {
 		Lines []TalkLine `json:"lines"`
 	}
-	doc.Lines = lines
-	if err := s.narr.PutNarrDoc(ctx, key, &doc); err != nil {
+	doc.Lines = append([]TalkLine(nil), lines...)
+	if err := store.PutNarrDoc(ctx, key, &doc); err != nil {
 		slog.Warn("narration seed commit failed", "key", key, "err", err)
-	} else {
-		slog.Info("narration seeded (revision 1)", "key", key)
+		return nil
 	}
+	slog.Info("narration seeded (revision 1)", "key", key)
+	return lines
 }
 
 // advanceTalk: enter advances the shown line; once the convo runs dry

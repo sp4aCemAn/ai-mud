@@ -320,10 +320,18 @@ type NarrStore interface {
 }
 
 // AttachNarrStore wires the conversation read path; nil = the payload
-// and canned pool only (the commit chain is optional).
+// and canned pool only (the commit chain is optional). Attach/detach is
+// guarded by playersMu and bumps the narration generation so results
+// from in-flight reads against a replaced store are discarded.
 func (s *Server) AttachNarrStore(store NarrStore) {
+	s.playersMu.Lock()
 	s.narr = store
-	if s.narr != nil {
+	s.narrGen++
+	s.narrCache = nil
+	s.narrLoading = nil
+	s.narrWaiters = nil
+	s.playersMu.Unlock()
+	if store != nil {
 		slog.Info("narration commit store attached (revisions replay from the world record)")
 	}
 }

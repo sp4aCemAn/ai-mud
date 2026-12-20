@@ -11,12 +11,19 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"reflect"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
+
+// defaultIOTimeout bounds storage I/O performed on request paths when the
+// Server has no explicit ioTimeout configured. Storage calls never run
+// under playersMu; a bounded context keeps a slow/unreachable store from
+// pinning a tool verb or narration refresh forever.
+const defaultIOTimeout = 3 * time.Second
 
 // Session is the write-end of a connected player (SSH, web, etc).
 type Session interface {
@@ -40,6 +47,16 @@ type Server struct {
 	// players are keyed by fingerprint (the identity for now).
 	playersMu sync.Mutex
 	players   map[string]*Player
+
+	// toolMu serializes mutating authoring verbs across their
+	// snapshot → unlock → storage I/O → relock/revalidate windows so
+	// concurrent tools cannot lost-update each other. Lock order is
+	// always toolMu BEFORE playersMu; never acquire toolMu while
+	// holding playersMu.
+	toolMu sync.Mutex
+	// ioTimeout optionally overrides defaultIOTimeout (set before serving;
+	// tests use a short value). Zero means defaultIOTimeout.
+	ioTimeout time.Duration
 
 	// loaded is the persisted-world spec (nil = classic seed-env flow).
 	loaded *WorldSpec
@@ -65,8 +82,18 @@ type Server struct {
 	talks map[string]*Talk
 
 	// narr: the narration commit store (slice 5: relational revisions;
-	// nil = payload + canned only)
+	// nil = payload + canned only). Guarded by playersMu.
 	narr NarrStore
+	// narrCache/narrLoading/narrWaiters/narrGen coordinate asynchronous
+	// narration tip reads and seed commits so storage I/O never runs
+	// under playersMu. All are guarded by playersMu.
+	narrCache   map[string][]TalkLine
+	narrLoading map[string]bool
+	narrWaiters map[string][]narrWaiter
+	narrGen     uint64
+	// narrWriteMu serializes seed check+commit off-lock. Never held
+	// together with playersMu.
+	narrWriteMu sync.Mutex
 
 	// stays: per-fingerprint sleep sequences (slice 4)
 	stays map[string]*Stay
@@ -106,15 +133,19 @@ func NewServer() *Server {
 // The call remains as a grow-hint for legacy resize flows.
 func (s *Server) regenWorld(pw, ph int) {
 	ww, wh := dim(pw, MinW, MaxW), dim(ph, MinH, MaxH)
-	if s.state != nil && s.state.ww == ww && s.state.wh == wh {
+	// Take playersMu BEFORE reading world dims: the same-size early
+	// return used to race the grow path's writes to ww/wh.
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	w := s.state
+	if w == nil {
+		return
+	}
+	if w.ww == ww && w.wh == wh {
 		return // no-op: same size, keep the world stable
 	}
 
-	s.playersMu.Lock()
-	defer s.playersMu.Unlock()
-
 	// the world GROWS to fit a bigger board and never shrinks
-	w := s.state
 	wWW, wWH := w.ww, w.wh
 	newW, newH := max(ww, wWW), max(wh, wWH)
 	if newW == wWW && newH == wWH {
@@ -123,6 +154,9 @@ func (s *Server) regenWorld(pw, ph int) {
 	versionBefore := w.version
 	s.absorbInto(newW-1, newH-1, 0, 0)
 	s.replayContentReared(versionBefore)
+	// Resize/replay may rebuild the enemy roster; never leave a fight
+	// pointing at a record that was dropped or died during the replay.
+	s.dropInvalidFightsLocked()
 	s.landSpawnRing()
 	// players keep their positions (the world only grew)
 	for fp := range s.players {
@@ -130,6 +164,32 @@ func (s *Server) regenWorld(pw, ph int) {
 	}
 	s.gmNote("world", "the world grew")
 	slog.Info("world grew", "size", fmt.Sprintf("%dx%d", w.ww, w.wh))
+}
+
+// dropInvalidFightsLocked clears open fights whose enemy vanished or is
+// dead (nil records too). Assumes playersMu is held.
+func (s *Server) dropInvalidFightsLocked() {
+	if s.state == nil || s.state.fights == nil {
+		return
+	}
+	for fp, f := range s.state.fights {
+		if f == nil {
+			delete(s.state.fights, fp)
+			continue
+		}
+		if e := s.state.enemies[f.EnemyID]; e == nil || e.HP <= 0 {
+			delete(s.state.fights, fp)
+		}
+	}
+}
+
+// ioContext returns a bounded context for storage I/O on request paths.
+func (s *Server) ioContext() (context.Context, context.CancelFunc) {
+	timeout := s.ioTimeout
+	if timeout <= 0 {
+		timeout = defaultIOTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 func max(a, b int) int {
@@ -158,19 +218,41 @@ func (s *Server) Attach(sess Session) {
 	slog.Info("session attached", "id", sess.ID())
 }
 
-// Detach removes a connected client.
+// Detach removes a connected client. If a newer session reused the same
+// ID after this one was attached, the old detach must not evict it.
 func (s *Server) Detach(sess Session) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.sessions, sess.ID())
+	if cur, ok := s.sessions[sess.ID()]; ok && sameSession(cur, sess) {
+		delete(s.sessions, sess.ID())
+	}
+	s.mu.Unlock()
 	slog.Info("session detached", "id", sess.ID())
 }
 
-// Broadcast sends a message to every attached session.
+// sameSession compares session identity safely even for uncomparable
+// Session implementations.
+func sameSession(a, b Session) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.IsValid() && vb.IsValid() && va.Type() == vb.Type() && va.Type().Comparable() {
+		return a == b
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// Broadcast sends a message to every attached session. The session
+// slice is copied under the lock; Write runs unlocked so a slow client
+// cannot stall Attach/Detach.
 func (s *Server) Broadcast(msg []byte) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	sessions := make([]Session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	s.mu.RUnlock()
+	for _, sess := range sessions {
 		if _, err := sess.Write(msg); err != nil {
 			slog.Warn("broadcast write failed", "id", sess.ID(), "err", err)
 		}
