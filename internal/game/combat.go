@@ -357,8 +357,12 @@ func (s *Server) runFight(fp, action string, w *worldState, p *Player) ([]string
 			p.Inventory = make(map[string]int)
 		}
 		if pot := w.rnd.Intn(5); pot < 2 {
-			p.Inventory["potion"]++
-			formatEvent(&events, "you pocket a dark potion from the remains")
+			// authoritative registry ref: drop key matches ItemSpec.Inv
+			// (the same key PackPotions/useItem use), never a literal.
+			if spec, ok := s.itemRegistry().spec("potion:dark"); ok && spec.Kind == itemKindPotion && spec.Inv != "" {
+				p.Inventory[spec.Inv]++
+				formatEvent(&events, "you pocket a dark potion from the remains")
+			}
 		}
 		res := []string{
 			fmt.Sprintf("the %s fall silent (+%dc +%dx)", f.Name, coins, xp),

@@ -68,7 +68,19 @@ func townWalkable(t *TownState, x, y int) bool {
 // buildTown turns an authored village row into the deterministic grid:
 // walled rect, one gate doorway on the west rim, authored interior
 // patches applied over the base plate, NPC dots projected walkable.
+// The package-level wrapper uses a fresh isolated registry (legacy
+// callers/tests); Server paths call buildTownWith with their own scope.
 func buildTown(o storage.WorldObject) *TownState {
+	return buildTownWith(o, newItemRegistry())
+}
+
+// buildTownWith is the per-Server builder: local goods register into the
+// Server's own ItemRegistry and wares resolve within that same scope, so
+// two servers/worlds never share or leak catalogs.
+func buildTownWith(o storage.WorldObject, reg *ItemRegistry) *TownState {
+	if reg == nil {
+		reg = newItemRegistry()
+	}
 	tw, th := townDims(o)
 	t := &TownState{ID: o.ID,
 		Name: sanitizeFreeText(o.Name, displayNameMaxRunes),
@@ -131,12 +143,10 @@ func buildTown(o storage.WorldObject) *TownState {
 	}
 	_ = json.Unmarshal(o.Payload, &payload)
 
-	// town-local goods (slice 5): data.items merges into the registry —
-	// the namespace rule makes ids unique (the no-collision check ran
-	// at tool write time)
-	for _, it := range payload.Items {
-		registerLocalItem(it)
-	}
+	// town-local goods (slice 5 / WP-14): data.items registers into this
+	// Server's registry; the namespace rule + collision checks make ids
+	// unique, and read-path defense skips/logs malformed persisted rows.
+	reg.replaceTownItems(t.Name, payload.Items)
 
 	t.NPCConvo = make(map[string][]TalkLine)
 	for _, npc := range payload.NPCs {
@@ -156,7 +166,7 @@ func buildTown(o storage.WorldObject) *TownState {
 		// unknown authored refs never land (a GM typo must never
 		// block a town); the counter just shows less
 		for _, ref := range npc.Wares {
-			if !knownItem(ref) {
+			if !reg.knownItem(ref) {
 				slog.Warn("village wares ref unknown, dropping", "town", t.Name, "ref", ref)
 				continue
 			}
@@ -231,7 +241,7 @@ func (s *Server) townOrBuild(townID int64) *TownState {
 	if !ok {
 		return nil
 	}
-	t := buildTown(row)
+	t := buildTownWith(row, s.itemRegistry())
 	if s.towns == nil {
 		s.towns = make(map[int64]*TownState)
 	}
@@ -249,6 +259,12 @@ func (s *Server) registerTown(row storage.WorldObject) {
 	if s.townRows == nil {
 		s.townRows = make(map[int64]storage.WorldObject)
 	}
+	// A refreshed/renamed row retires its prior local-item scope; the
+	// fresh build re-registers the current payload's valid goods.
+	if old, ok := s.townRows[row.ID]; ok && old.Name != row.Name {
+		s.itemRegistry().clearTownItems(old.Name)
+	}
+	s.itemRegistry().clearTownItems(row.Name)
 	s.townRows[row.ID] = row
 	delete(s.towns, row.ID) // a warm state rebuilds from the fresh row
 	s.dropTownStores(row.ID)
@@ -435,28 +451,18 @@ func (s *Server) inTownInteract(p *Player, dx, dy int) *Player {
 	return p
 }
 
-// registerLocalItem merges one town-scoped ItemSpec into the registry
-// (no-collision: tool-time validation enforced the "<town>:" prefix;
-// we still guard here so boot replay of an older row can't shadow).
-func registerLocalItem(it ItemSpec) {
-	if catalog == nil {
-		initCatalog()
-	}
-	if _, exists := catalog[it.ID]; exists {
-		return // never shadow a known item (global takes precedence)
-	}
-	catalog[it.ID] = it
-}
-
 // tshopFor materializes the counter for one storekeep dot — the dot
-// IS the broker: wares are the refs the dot carries.
+// IS the broker: wares are the refs the dot carries, resolved against
+// this Server's own item registry.
 func (s *Server) tshopFor(t *TownState, i int) *Store {
 	dot := t.Dots[i]
+	reg := s.itemRegistry()
 	return &Store{
 		Keeper: dot.Name,
 		Town:   t.Name,
 		Pitch:  fmt.Sprintf("%s runs the counter — \"no credit, outlander.\"", dot.Name),
-		Lines:  shopLinesFrom(dot.Wares),
+		Lines:  reg.shopLines(dot.Wares),
+		items:  reg,
 	}
 }
 

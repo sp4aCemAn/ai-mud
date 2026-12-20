@@ -107,6 +107,12 @@ type Server struct {
 	stores  map[string]*Store
 	storeOf map[string]string
 
+	// items is the per-Server item catalog (WP-14): globals seeded and
+	// town-local goods registered per server, isolated from other
+	// servers/worlds. Initialized lazily via itemsOnce / itemRegistry().
+	items     *ItemRegistry
+	itemsOnce sync.Once
+
 	// gmWake: the frontier door (1-buffer, coalescing) — the harness
 	// drains it via Poke() each cadence; explorers poke it instantly.
 	gmWake chan struct{}

@@ -102,18 +102,24 @@ func validateVillageData(name string, payload json.RawMessage) error {
 	if err := json.Unmarshal(payload, &d); err != nil {
 		return fmt.Errorf("village data is malformed: %w", err)
 	}
+	if len(d.Items) > maxVillageItems {
+		return fmt.Errorf("village has too many items (%d; max %d)", len(d.Items), maxVillageItems)
+	}
+	seenIDs := make(map[string]bool, len(d.Items))
+	seenInv := make(map[string]bool, len(d.Items))
 	for _, it := range d.Items {
-		if !isLocalItemID(name, it.ID) {
-			return fmt.Errorf("local item %q must be namespaced as %s:<thing>", it.ID, name)
+		if err := validateVillageItemSpec(name, it); err != nil {
+			return err
 		}
-		if err := validateDisplayText("item id", it.ID, displayTextMaxRunes, true); err != nil {
-			return fmt.Errorf("local item %q: %w", it.ID, err)
+		if seenIDs[it.ID] {
+			return fmt.Errorf("duplicate local item id %q", it.ID)
 		}
-		if err := validateDisplayText("item name", it.Name, displayTextMaxRunes, true); err != nil {
-			return fmt.Errorf("local item %q: %w", it.ID, err)
-		}
-		if err := validateDisplayText("item description", it.Desc, displayTextMaxRunes, false); err != nil {
-			return fmt.Errorf("local item %q: %w", it.ID, err)
+		seenIDs[it.ID] = true
+		if it.Kind == itemKindPotion {
+			if seenInv[it.Inv] || globalPotionInvKey(it.Inv) {
+				return fmt.Errorf("local item %q inventory key %q collides with another potion", it.ID, it.Inv)
+			}
+			seenInv[it.Inv] = true
 		}
 	}
 	for _, npc := range d.NPCs {

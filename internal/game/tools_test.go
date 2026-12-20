@@ -605,3 +605,182 @@ func TestUpdateObjectDuringFightNoStaleEnemyID(t *testing.T) {
 		})
 	}
 }
+
+// WP-14: malformed village item payloads are rejected at tool-write time
+// (PlaceObject/UpdateObject -> validateVillageData), while boundary-valid
+// payloads still pass. Full replay skip-on-load coverage lives in
+// store_test.go/item_test.go.
+func TestVillageItemValidationToolWrite(t *testing.T) {
+	validGear := func() map[string]any {
+		return map[string]any{
+			"id": "ashfen:ward", "name": "ward", "desc": "guards",
+			"price": 5, "kind": "gear", "effect": "def:+1",
+		}
+	}
+	validPotion := func() map[string]any {
+		return map[string]any{
+			"id": "ashfen:tincture", "name": "tincture", "desc": "heals",
+			"price": 5, "kind": "potion", "effect": "hp:+8", "inv": "ashfen tinctures",
+		}
+	}
+	makePayload := func(items []map[string]any) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{"items": items})
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		return raw
+	}
+	// boundary-valid: price 0, max board, 32 items all unique
+	if err := validateVillageData("ashfen", makePayload([]map[string]any{{
+		"id": "ashfen:free", "name": "free sample", "desc": "tiny",
+		"price": 0, "kind": "potion", "effect": "mana:+50", "inv": "free samples",
+	}})); err != nil {
+		t.Fatalf("boundary-valid price-0 potion rejected: %v", err)
+	}
+	many := make([]map[string]any, 0, maxVillageItems)
+	for i := 0; i < maxVillageItems; i++ {
+		many = append(many, map[string]any{
+			"id": fmt.Sprintf("ashfen:item%d", i), "name": "thing", "desc": "d",
+			"price": 1, "kind": "gear", "effect": "atk:+1",
+		})
+	}
+	if err := validateVillageData("ashfen", makePayload(many)); err != nil {
+		t.Fatalf("32-item village rejected: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		items []map[string]any
+	}{
+		{"negative_price", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["price"] = -1
+			return it
+		}()}},
+		{"price_over_max", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["price"] = maxItemPrice + 1
+			return it
+		}()}},
+		{"unknown_kind", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["kind"] = "relic"
+			return it
+		}()}},
+		{"gear_effect_over", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["effect"] = "atk:+6"
+			return it
+		}()}},
+		{"gear_effect_negative", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["effect"] = "def:-1"
+			return it
+		}()}},
+		{"gear_effect_unknown", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["effect"] = "luck:+2"
+			return it
+		}()}},
+		{"potion_effect_over", []map[string]any{func() map[string]any {
+			it := validPotion()
+			it["effect"] = "hp:+51"
+			return it
+		}()}},
+		{"potion_effect_mana_over", []map[string]any{func() map[string]any {
+			it := validPotion()
+			it["effect"] = "mana:+51"
+			return it
+		}()}},
+		{"potion_empty_inv", []map[string]any{func() map[string]any {
+			it := validPotion()
+			it["inv"] = "  "
+			return it
+		}()}},
+		{"potion_control_inv", []map[string]any{func() map[string]any {
+			it := validPotion()
+			it["inv"] = "bad\x00key"
+			return it
+		}()}},
+		{"potion_reserved_inv", []map[string]any{func() map[string]any {
+			it := validPotion()
+			it["inv"] = "dark potions"
+			return it
+		}()}},
+		{"duplicate_ids", []map[string]any{validGear(), validGear()}},
+		{"duplicate_inv", []map[string]any{
+			func() map[string]any {
+				it := validPotion()
+				it["id"] = "ashfen:p1"
+				it["inv"] = "same key"
+				return it
+			}(),
+			func() map[string]any {
+				it := validPotion()
+				it["id"] = "ashfen:p2"
+				it["inv"] = "same key"
+				return it
+			}(),
+		}},
+		{"unprefixed_id", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["id"] = "ward"
+			return it
+		}()}},
+		{"oversized_name", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["name"] = strings.Repeat("x", displayTextMaxRunes+1)
+			return it
+		}()}},
+		{"oversized_desc", []map[string]any{func() map[string]any {
+			it := validGear()
+			it["desc"] = strings.Repeat("y", displayTextMaxRunes+1)
+			return it
+		}()}},
+	}
+	overLimit := make([]map[string]any, 0, maxVillageItems+1)
+	for i := 0; i < maxVillageItems+1; i++ {
+		overLimit = append(overLimit, map[string]any{
+			"id": fmt.Sprintf("ashfen:over%d", i), "name": "thing", "desc": "d",
+			"price": 1, "kind": "gear", "effect": "atk:+1",
+		})
+	}
+	cases = append(cases, struct {
+		name  string
+		items []map[string]any
+	}{"over_32_items", overLimit})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateVillageData("ashfen", makePayload(tc.items)); err == nil {
+				t.Fatalf("validateVillageData accepted %s", tc.name)
+			}
+		})
+	}
+
+	// Global ID shadowing (village named "potion", id "potion:dark").
+	if err := validateVillageData("potion", makePayload([]map[string]any{{
+		"id": "potion:dark", "name": "fake dark", "desc": "d",
+		"price": 1, "kind": "potion", "effect": "hp:+8", "inv": "fake darks",
+	}})); err == nil {
+		t.Fatal("local item shadowing a global id must be rejected")
+	}
+
+	// The same rejection rides PlaceObject's village path and leaves no
+	// authored row behind.
+	s := NewServerWorld(WorldSpec{Name: "ashfen", Seed: 20260909, WW: WorldW, WH: WorldH})
+	fs := newFakeStore(5)
+	s.AttachWorldStore(fs, 5)
+	x, y := 40, 20
+	bad := validGear()
+	bad["price"] = -5
+	if _, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectVillage, Name: "ashfen", X: &x, Y: &y, Radius: 4,
+		Data: makePayload([]map[string]any{bad}),
+	}); err == nil {
+		t.Fatal("PlaceObject accepted village with negative-price item")
+	}
+	if len(fs.rows) != 0 {
+		t.Fatalf("rejected village item still persisted a row: %+v", fs.rows)
+	}
+}
