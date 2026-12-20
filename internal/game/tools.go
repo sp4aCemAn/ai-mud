@@ -219,6 +219,11 @@ func (s *Server) PlaceObject(spec ObjectSpec) (ObjectSummary, error) {
 			return ObjectSummary{}, err
 		}
 	}
+	// an anchor is both-or-neither: reject half-anchors instead of
+	// silently randomizing them (or nil-dereferencing in toObjectRow).
+	if (spec.X == nil) != (spec.Y == nil) {
+		return ObjectSummary{}, errors.New("both anchor coords required (or neither)")
+	}
 
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
@@ -227,7 +232,7 @@ func (s *Server) PlaceObject(spec ObjectSpec) (ObjectSummary, error) {
 	x, y := 0, 0
 	if spec.Kind == storage.ObjectEdit {
 		// edits carry their own tile deltas; the anchor is nominal
-	} else if spec.X == nil || spec.Y == nil {
+	} else if spec.X == nil {
 		x, y = w.pickRegionSpot(w.spawnX, w.spawnY, 3)
 	} else {
 		// negative coords are LEGAL absolute coords on the infinite
@@ -250,7 +255,10 @@ func (s *Server) PlaceObject(spec ObjectSpec) (ObjectSummary, error) {
 		x, y = *spec.X, *spec.Y
 	}
 
-	row := toObjectRow(spec, s.worldID())
+	row, err := toObjectRow(spec, s.worldID())
+	if err != nil {
+		return ObjectSummary{}, err
+	}
 	row.HomeX, row.HomeY = x, y // the row records where the dot really is
 	if s.wstore != nil {
 		if err := s.wstore.UpsertObject(context.Background(), &row); err != nil {
@@ -326,6 +334,9 @@ func (s *Server) UpdateObject(id int64, patch ObjectPatch) (ObjectSummary, error
 		row.Payload = *patch.Data
 	}
 	if row.Kind == storage.ObjectVillage && oldRow.Kind == storage.ObjectVillage {
+		if len(row.Payload) == 0 {
+			row.Payload = json.RawMessage(`{}`)
+		}
 		if err := validateVillageData(row.Name, row.Payload); err != nil {
 			return ObjectSummary{}, err
 		}
@@ -339,7 +350,11 @@ func (s *Server) UpdateObject(id int64, patch ObjectPatch) (ObjectSummary, error
 	s.objects[idx] = row
 
 	// village edits reshape (or retire) their town; a warm TownState
-	// rebuilds lazily from the new row
+	// rebuilds lazily from the new row. Players inside are returned to
+	// their world anchor and town-bound overlays drop with the old form.
+	if row.Kind == storage.ObjectVillage || oldRow.Kind == storage.ObjectVillage {
+		s.evictTownPlayersLocked(row.ID, "the town shifts beneath you — you stand again on the dark road")
+	}
 	if row.Kind == storage.ObjectVillage {
 		s.registerTown(row)
 	} else if oldRow.Kind == storage.ObjectVillage {
@@ -387,6 +402,7 @@ func (s *Server) RemoveObject(id int64) error {
 		delete(s.townRows, row.ID)
 		delete(s.towns, row.ID)
 		s.dropTownStores(row.ID)
+		s.evictTownPlayersLocked(row.ID, "the town has vanished — you stand again on the dark road")
 	}
 
 	if s.loaded != nil {
@@ -420,9 +436,34 @@ func (s *Server) Objects(kinds ...string) []ObjectSummary {
 
 // --- internals ---------------------------------------------------------------
 
+// evictTownPlayersLocked returns every player inside townID to their
+// world return anchor and drops town-bound overlays so no stale townRef
+// outlives the row. Assumes playersMu is held.
+func (s *Server) evictTownPlayersLocked(townID int64, notice string) {
+	for fp, p := range s.players {
+		if p == nil || p.townRef == nil || p.townRef.TownID != townID {
+			continue
+		}
+		r := p.townRef
+		p.X, p.Y = r.ReturnX, r.ReturnY
+		p.townRef = nil
+		delete(s.talks, fp)
+		delete(s.stayOffers, fp)
+		delete(s.storeOf, fp)
+		delete(s.stays, fp)
+		if s.state != nil && notice != "" {
+			s.state.setEvent(fp, notice)
+		}
+	}
+}
+
 // toObjectRow shapes a spec into the storage row (home lands at the
-// applied anchor so replay finds the dot where it really is).
-func toObjectRow(spec ObjectSpec, worldID int64) storage.WorldObject {
+// applied anchor so replay finds the dot where it really is). Asymmetric
+// anchors are rejected rather than nil-dereferenced.
+func toObjectRow(spec ObjectSpec, worldID int64) (storage.WorldObject, error) {
+	if (spec.X == nil) != (spec.Y == nil) {
+		return storage.WorldObject{}, errors.New("both anchor coords required (or neither)")
+	}
 	x, y := 0, 0
 	if spec.X != nil {
 		x, y = *spec.X, *spec.Y
@@ -437,7 +478,7 @@ func toObjectRow(spec ObjectSpec, worldID int64) storage.WorldObject {
 		Radius:  spec.Radius,
 		Tiles:   spec.Tiles,
 		Payload: spec.Data,
-	}
+	}, nil
 }
 
 // applyObject puts one authored row on the live world (the PlaceObject
@@ -467,6 +508,7 @@ func (s *Server) dropLive(objID int64) {
 	for id, e := range w.enemies {
 		if e.ObjID == objID {
 			delete(w.enemies, id)
+			s.clearFightsForEnemyLocked(id)
 		}
 	}
 	if w.npcDot.ObjID == objID {

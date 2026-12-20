@@ -121,16 +121,27 @@ func (s *Server) replayContentReared(base uint64) {
 		w.version = base
 	}
 
+	// Remember existing enemy IDs by authored row so a replay can hand
+	// the same live ID back to the same row; fights against surviving
+	// enemies stay pointed at a real enemy instead of a missing ID.
+	oldEnemyID := make(map[int64]int)
+	for _, e := range w.enemies {
+		if e != nil && e.ObjID != 0 {
+			oldEnemyID[e.ObjID] = e.ID
+		}
+	}
+
 	// terrain is the infinite chunk plane (fixed by the seed) — no tile
 	// regen happens anymore; the record's dims were the BOOT rect.
 	w.enemies = map[int]*Enemy{}
 	w.npcDot = Dot{X: -1, Y: -1}
 
-	// villages register as towns (the lazy TownState builds on entry)
+	// villages register as towns (the lazy TownState builds on entry);
+	// their gates are painted after terrain edits so an authored edit
+	// can never erase the intrinsic door mark.
 	for _, o := range s.objects {
 		if o.Kind == storage.ObjectVillage {
 			s.registerTown(o)
-			s.paintGate(o) // the door mark is intrinsic to the village row
 		}
 	}
 	// the record's spawn only wins when it's still walkable on the
@@ -147,10 +158,16 @@ func (s *Server) replayContentReared(base uint64) {
 		}
 	}
 
-	// first pass: terrain edits (they can open or close tiles)
+	// first pass: terrain edits (they can open or close tiles), then the
+	// village door marks land on top so gates always win.
 	for _, o := range s.objects {
 		if o.Kind == storage.ObjectEdit {
 			s.applyTerrainEdit(o)
+		}
+	}
+	for _, o := range s.objects {
+		if o.Kind == storage.ObjectVillage {
+			s.paintGate(o)
 		}
 	}
 	w.changed()
@@ -173,6 +190,13 @@ func (s *Server) replayContentReared(base uint64) {
 			}
 			count, level := groupStats(o)
 			if e, ok := w.spawnEnemyAt(o.Name, count, level, x, y); ok {
+				if oldID, reuse := oldEnemyID[o.ID]; reuse && o.ID != 0 {
+					if _, taken := w.enemies[oldID]; !taken {
+						delete(w.enemies, e.ID)
+						e.ID = oldID
+						w.enemies[oldID] = e
+					}
+				}
 				e.ObjID = o.ID
 			}
 			w.changed()
@@ -185,6 +209,27 @@ func (s *Server) replayContentReared(base uint64) {
 				npcPlaced = true
 				w.changed()
 			}
+		}
+	}
+
+	// Reconcile open fights with the rebuilt enemy roster: keep fights
+	// whose enemy survived (refreshed to the replayed stats) and drop
+	// any pointing at a vanished/removed enemy or nil record.
+	if w.fights != nil {
+		for fp, f := range w.fights {
+			if f == nil {
+				delete(w.fights, fp)
+				continue
+			}
+			e := w.enemies[f.EnemyID]
+			if e == nil || e.HP <= 0 {
+				delete(w.fights, fp)
+				continue
+			}
+			f.Name = e.Name
+			f.Count = e.Count
+			f.EnemyHP = e.HP
+			f.EnemyMaxHP = e.MaxHP
 		}
 	}
 }

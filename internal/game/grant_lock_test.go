@@ -88,6 +88,11 @@ func TestTownRemovedWhileInsideReturnsPlayerWithoutDeadlock(t *testing.T) {
 	if err := s.RemoveObject(obj.ID); err != nil {
 		t.Fatalf("remove village: %v", err)
 	}
+	// WP-06 now eagerly frees townRef on removal; re-dangle it here so the
+	// lazy inTownInteract defense-in-depth below stays covered.
+	s.playersMu.Lock()
+	s.players["fp"].townRef = &townRef{TownID: obj.ID, ReturnX: obj.X - 1, ReturnY: obj.Y}
+	s.playersMu.Unlock()
 
 	// A locked Result/Command path while townRef dangles must not panic
 	// or re-lock; the view falls back to the outside world.
