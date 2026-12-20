@@ -83,7 +83,7 @@ func TestTownEnterExitRoundtrip(t *testing.T) {
 	}
 
 	// the town view shape: small rect, NPC dots present
-	inside := s.currentWorld("fp")
+	inside := s.WorldView("fp")
 	if inside.W == WorldW || inside.H == WorldH {
 		t.Fatalf("town view shape was the world rect: %+v", inside.W)
 	}

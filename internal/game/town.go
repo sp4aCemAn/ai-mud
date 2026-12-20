@@ -56,6 +56,9 @@ type TownState struct {
 
 // townWalkable is the town's own walk check (walls + water block).
 func townWalkable(t *TownState, x, y int) bool {
+	if t == nil {
+		return false
+	}
 	if x < 0 || y < 0 || y >= len(t.Tiles) || x >= len([]rune(t.Tiles[y])) {
 		return false
 	}
@@ -293,6 +296,7 @@ func (s *Server) townAt(x, y int) int64 {
 
 // enterTown: the 町 step materializes the player inside the town's
 // doorway; the world tile they left from becomes the return anchor.
+// Assumes the caller holds playersMu.
 func (s *Server) enterTown(p *Player, townID int64) {
 	t := s.townOrBuild(townID)
 	if t == nil {
@@ -357,10 +361,26 @@ func narrKey(worldID, townID int64, npc string) string {
 
 // inTownInteract: the movement inside a nested town. Same bump
 // semantics as the world, plus slice 3: the NPC bump OPENS A TALK.
+// Assumes the caller holds playersMu.
 func (s *Server) inTownInteract(p *Player, dx, dy int) *Player {
 	r := p.townRef
+	if r == nil {
+		return p // defensive: callers dispatch only when townRef is set
+	}
 	t := s.townOrBuild(r.TownID)
 	w := s.state
+	if t == nil {
+		// The village row vanished while the player was inside (tool
+		// removal/refresh or replay): return to the world anchor and
+		// drop town-bound overlays instead of dereferencing nil.
+		p.X, p.Y = r.ReturnX, r.ReturnY
+		p.townRef = nil
+		delete(s.talks, p.Fingerprint)
+		delete(s.stayOffers, p.Fingerprint)
+		delete(s.storeOf, p.Fingerprint)
+		w.setEvent(p.Fingerprint, "the town has vanished — you stand again on the dark road")
+		return p
+	}
 	nx, ny := p.X+dx, p.Y+dy
 	// the doorway check comes FIRST: the door tile sits on the rim
 	if nx == t.ExitX && ny == t.ExitY {
@@ -431,9 +451,12 @@ func (s *Server) tshopFor(t *TownState, i int) *Store {
 		Lines:  shopLinesFrom(dot.Wares),
 	}
 }
+
+// townOccupiedByPlayer finds another player in the same town on a tile.
+// Assumes the caller holds playersMu.
 func (s *Server) townOccupiedByPlayer(t *TownState, fp string, x, y int) string {
 	for id, other := range s.players {
-		if id == fp || other.townRef == nil || other.townRef.TownID != t.ID {
+		if id == fp || other == nil || other.townRef == nil || other.townRef.TownID != t.ID {
 			continue
 		}
 		if other.X == x && other.Y == y {
@@ -446,29 +469,40 @@ func (s *Server) townOccupiedByPlayer(t *TownState, fp string, x, y int) string 
 // TownView builds the town-rect snapshot (same World contract as the
 // outside view — the UI renders it with the same machinery; towns are
 // small and fixed, so the camera just centers it, co-presence included).
+// It takes playersMu and delegates to townViewLocked.
 func (s *Server) TownView(fp string, townID int64) World {
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	return s.townViewLocked(fp, townID)
+}
+
+// townViewLocked builds the town-rect snapshot; assumes playersMu is
+// held. A vanished town falls back to the outside world snapshot
+// directly (never re-locks via WorldView).
+func (s *Server) townViewLocked(fp string, townID int64) World {
 	t := s.townOrBuild(townID)
 	if t == nil {
-		return s.WorldView(fp) // town row vanished: fall back outside
+		return s.worldSnapshot() // town row vanished: fall back outside
 	}
 	out := World{
 		W: t.TW, H: t.TH,
 		OriginX: 0, OriginY: 0,
-		Version: s.townVersion(t),
+		Version: s.townVersionLocked(t),
 		Tiles:   append([]string{}, t.Tiles...),
 		SpawnX:  t.EntryX, SpawnY: t.EntryY,
 	}
-	dots := outDots(s, fp, t)
+	dots := outDotsLocked(s, fp, t)
 	out.Dots = append(dots, t.Dots...)
 	return out
 }
 
-// outDots renders the co-presence dots: every OTHER player in this
-// town shows up as their own marker (the shared-room effect).
-func outDots(s *Server, fp string, t *TownState) []Dot {
+// outDotsLocked renders the co-presence dots: every OTHER player in
+// this town shows up as their own marker (the shared-room effect).
+// Assumes playersMu is held.
+func outDotsLocked(s *Server, fp string, t *TownState) []Dot {
 	var others []Dot
 	for id, other := range s.players {
-		if id == fp || other.townRef == nil || other.townRef.TownID != t.ID {
+		if id == fp || other == nil || other.townRef == nil || other.townRef.TownID != t.ID {
 			continue
 		}
 		others = append(others, Dot{X: other.X, Y: other.Y,
@@ -477,14 +511,18 @@ func outDots(s *Server, fp string, t *TownState) []Dot {
 	return others
 }
 
-// townVersion folds the co-presence count into a stable version base —
-// town tiles never change in this slice; the roster re-count nudges
-// the version so player dots refresh when someone joins/leaves.
-func (s *Server) townVersion(t *TownState) uint64 {
+// townVersionLocked folds the co-presence count into a stable version
+// base — town tiles never change in this slice; the roster re-count
+// nudges the version so player dots refresh when someone joins/leaves.
+// Assumes playersMu is held.
+func (s *Server) townVersionLocked(t *TownState) uint64 {
+	if t == nil {
+		return 0
+	}
 	base := uint64(t.TW)*1_000_000 + uint64(t.TH)*1_000
 	n := 0
 	for id := range s.players {
-		if p := s.players[id]; p.townRef != nil && p.townRef.TownID == t.ID {
+		if p := s.players[id]; p != nil && p.townRef != nil && p.townRef.TownID == t.ID {
 			n++
 		}
 	}

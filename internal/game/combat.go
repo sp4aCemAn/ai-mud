@@ -254,17 +254,56 @@ type Result struct {
 	Events []string
 }
 
+// clearFightsForEnemyLocked drops every open fight that references
+// enemyID (plus any nil stale fight record). Assumes playersMu is held.
+func (s *Server) clearFightsForEnemyLocked(enemyID int) {
+	if s.state == nil || s.state.fights == nil {
+		return
+	}
+	for fp, f := range s.state.fights {
+		if f == nil || f.EnemyID == enemyID {
+			delete(s.state.fights, fp)
+		}
+	}
+}
+
+// clearFightsLocked drops every open fight. Assumes playersMu is held.
+func (s *Server) clearFightsLocked() {
+	if s.state == nil {
+		return
+	}
+	if s.state.fights == nil {
+		s.state.fights = make(map[string]*Fight)
+		return
+	}
+	clear(s.state.fights)
+}
+
 // --- turn-based combat -------------------------------------------------------
 
 // FightCmd implements Command's fight actions and keeps the fighter's
 // side of each duel honest: the player acts, the baddies respond.
+// Assumes playersMu is held.
 func (s *Server) runFight(fp, action string, w *worldState, p *Player) ([]string, *Fight) {
 	f, open := w.fights[fp]
-	if !open {
+	if !open || f == nil {
+		if open {
+			delete(w.fights, fp) // stale nil record: drop it and end cleanly
+		}
 		return []string{"nothing hostile here — you strike the dark air"}, nil
 	}
 
 	enemy := w.enemies[f.EnemyID]
+	if enemy == nil || enemy.HP <= 0 {
+		// stale fight after the enemy vanished (despawn/removal/replay):
+		// end the fight and return a clean event instead of panicking.
+		delete(w.fights, fp)
+		name := f.Name
+		if name == "" {
+			name = "enemy"
+		}
+		return []string{fmt.Sprintf("the %s are gone — the fight ends", name)}, nil
+	}
 	events := []string{}
 
 	// the player's half of the round
@@ -406,24 +445,30 @@ func (s *Server) worldSnapshot() World {
 	return out
 }
 
-// WorldView implements CombatView.
+// WorldView implements CombatView. It takes playersMu and delegates to
+// worldViewLocked; callers that already hold the lock use the locked
+// helpers directly.
 func (s *Server) WorldView(fp string) World {
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
-	// nested-room dispatch: a town player's view is the TOWN rect
+	return s.worldViewLocked(fp)
+}
+
+// worldViewLocked resolves the nested-room dispatch: a town player's
+// view is the TOWN rect, everyone else gets the outside snapshot.
+// Assumes playersMu is held and never re-locks it.
+func (s *Server) worldViewLocked(fp string) World {
 	if p := s.players[fp]; p != nil && p.townRef != nil {
-		return s.TownView(fp, p.townRef.TownID)
+		return s.townViewLocked(fp, p.townRef.TownID)
 	}
 	return s.worldSnapshot()
 }
 
 // currentWorld: nested dispatch for Result payloads (interact, fight,
-// store paths) — the same TownView seam WorldView uses.
+// store paths) — the same TownView seam WorldView uses. Assumes
+// playersMu is already held by the Result builder.
 func (s *Server) currentWorld(fp string) World {
-	if p := s.players[fp]; p != nil && p.townRef != nil {
-		return s.TownView(fp, p.townRef.TownID)
-	}
-	return s.worldSnapshot()
+	return s.worldViewLocked(fp)
 }
 
 func fightCopy(f *Fight) *Fight {
