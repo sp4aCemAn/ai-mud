@@ -23,6 +23,7 @@ data/
 *.key
 .env
 .env.*
+!.env.example
 
 # --- editors / IDEs ---
 .vscode/

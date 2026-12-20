@@ -1,15 +1,21 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 
 	"github.com/sp4aceman/ai-mud/internal/game"
 )
+
+// maxRequestBodyBytes caps JSON request bodies; larger bodies are
+// rejected with 413 rather than silently truncated.
+const maxRequestBodyBytes = 1 << 20
 
 // --- json plumbing -----------------------------------------------------------
 
@@ -22,17 +28,30 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = enc.Encode(v)
 }
 
-// readJSON bounds and decodes a request body into v.
+// readJSON requires Content-Type: application/json, rejects bodies over
+// maxRequestBodyBytes with 413, and rejects empty or malformed JSON with 400.
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	defer r.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	ct := r.Header.Get("Content-Type")
+	mt, _, err := mime.ParseMediaType(ct)
+	if ct == "" || err != nil || mt != "application/json" {
+		return &httpStatusError{http.StatusUnsupportedMediaType, "Content-Type must be application/json"}
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
 	if err != nil {
-		return err
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return &httpStatusError{http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds %d bytes", maxRequestBodyBytes)}
+		}
+		return &httpStatusError{http.StatusBadRequest, "read body: " + err.Error()}
 	}
-	if len(body) == 0 {
-		return nil
+	if len(bytes.TrimSpace(body)) == 0 {
+		return &httpStatusError{http.StatusBadRequest, "empty json body"}
 	}
-	return json.Unmarshal(body, v)
+	if err := json.Unmarshal(body, v); err != nil {
+		return &httpStatusError{http.StatusBadRequest, "malformed json: " + err.Error()}
+	}
+	return nil
 }
 
 // failJSON turns an error into a {"error": ...} reply.
@@ -79,7 +98,7 @@ func toolRoutes(gs *game.Server) http.Handler {
 	r.HandleFunc("POST /api/world/enemies", func(w http.ResponseWriter, r *http.Request) {
 		var spec game.SpawnEnemyGroupSpec
 		if err := readJSON(w, r, &spec); err != nil {
-			failJSON(w, &httpStatusError{http.StatusBadRequest, "bad spawn payload: " + err.Error()})
+			failJSON(w, err)
 			return
 		}
 		e, err := gs.SpawnEnemyGroup(spec)
@@ -110,7 +129,7 @@ func toolRoutes(gs *game.Server) http.Handler {
 			Text string `json:"text"`
 		}
 		if err := readJSON(w, r, &body); err != nil {
-			failJSON(w, &httpStatusError{http.StatusBadRequest, "bad announce payload: " + err.Error()})
+			failJSON(w, err)
 			return
 		}
 		if body.Text == "" {
@@ -134,7 +153,7 @@ func toolRoutes(gs *game.Server) http.Handler {
 	r.HandleFunc("POST /api/world/objects", func(w http.ResponseWriter, r *http.Request) {
 		var spec game.ObjectSpec
 		if err := readJSON(w, r, &spec); err != nil {
-			failJSON(w, &httpStatusError{http.StatusBadRequest, "bad place payload: " + err.Error()})
+			failJSON(w, err)
 			return
 		}
 		obj, err := gs.PlaceObject(spec)
@@ -154,7 +173,7 @@ func toolRoutes(gs *game.Server) http.Handler {
 		}
 		var patch game.ObjectPatch
 		if err := readJSON(w, r, &patch); err != nil {
-			failJSON(w, &httpStatusError{http.StatusBadRequest, "bad patch payload: " + err.Error()})
+			failJSON(w, err)
 			return
 		}
 		obj, err := gs.UpdateObject(id64, patch)
@@ -186,7 +205,7 @@ func toolRoutes(gs *game.Server) http.Handler {
 			Tiles json.RawMessage `json:"tiles"`
 		}
 		if err := readJSON(w, r, &body); err != nil {
-			failJSON(w, &httpStatusError{http.StatusBadRequest, "bad edit payload: " + err.Error()})
+			failJSON(w, err)
 			return
 		}
 		var deltas []game.TileEdit
@@ -219,16 +238,16 @@ func toolRoutes(gs *game.Server) http.Handler {
 }
 
 func pathID(s string) (int, error) {
-	var id int
-	if _, err := fmt.Sscanf(s, "%d", &id); err != nil {
+	id, err := strconv.Atoi(s)
+	if err != nil {
 		return 0, &httpStatusError{http.StatusBadRequest, "bad id"}
 	}
 	return id, nil
 }
 
 func pathID64(s string) (int64, error) {
-	var id int64
-	if _, err := fmt.Sscanf(s, "%d", &id); err != nil {
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
 		return 0, &httpStatusError{http.StatusBadRequest, "bad id"}
 	}
 	return id, nil
