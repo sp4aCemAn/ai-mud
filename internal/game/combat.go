@@ -243,6 +243,9 @@ type CombatView interface {
 }
 
 // Result carries everything a UI action might change at once.
+// All pointers/slices in a returned Result are independent copies of
+// live state (see resultLocked): callers may safely retain or mutate
+// them without touching the server.
 type Result struct {
 	Player Player
 	World  World
@@ -337,11 +340,22 @@ func (s *Server) runFight(fp, action string, w *worldState, p *Player) ([]string
 	f.Round++
 
 	if enemy.HP <= 0 {
-		// killed: rewards + respawn timer + close fight
+		// killed: rewards + respawn timer + close fight.
+		//
+		// Shared-kill policy (WP-12 / OQ-9 default): one reward per
+		// enemy-group kill, credited to the player who lands the
+		// killing blow. enemy.HP is checked > 0 at the top of this
+		// round under playersMu, so only one fighter can transition it
+		// to 0; every other open fight attached to this group is ended
+		// right here so no stale duel can outlive the kill (and later
+		// claim a second payout, quest credit, or crash on EnemyID).
 		coins := w.rnd.Intn(8) + 3 + 3*enemy.Count
 		xp := 5 + 6*enemy.Count
 		p.Coins += coins
 		p.XP += xp
+		if p.Inventory == nil {
+			p.Inventory = make(map[string]int)
+		}
 		if pot := w.rnd.Intn(5); pot < 2 {
 			p.Inventory["potion"]++
 			formatEvent(&events, "you pocket a dark potion from the remains")
@@ -356,7 +370,7 @@ func (s *Server) runFight(fp, action string, w *worldState, p *Player) ([]string
 		enemy.respawnAt = time.Now().Add(60 * time.Second)
 		enemy.HP = 0
 		w.changed()
-		delete(w.fights, fp)
+		s.clearFightsForEnemyLocked(enemy.ID)
 		return res, nil
 	}
 
@@ -402,10 +416,10 @@ func (s *Server) respawn(w *worldState, p *Player) {
 		p.townRef = nil
 		w.setEvent(p.Fingerprint, "you fell inside a town — the dark pulls you to the spawn")
 	}
-	// session hygiene: the death unmind any counter browse and a
-	// standing stay offer (the inn takes nothing for your night)
-	delete(s.storeOf, p.Fingerprint)
-	delete(s.stayOffers, p.Fingerprint)
+	// session hygiene: death closes every transient overlay/fight and
+	// unminds a counter browse, a sleep sequence/offer, or a talk
+	// (the inn takes nothing for your night).
+	s.clearPlayerOverlaysLocked(p.Fingerprint)
 }
 
 // checkLevel rolls XP thresholds and hits the player up.
@@ -451,7 +465,7 @@ func (s *Server) worldSnapshot() World {
 func (s *Server) WorldView(fp string) World {
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
-	return s.worldViewLocked(fp)
+	return copyWorld(s.worldViewLocked(fp))
 }
 
 // worldViewLocked resolves the nested-room dispatch: a town player's
@@ -472,6 +486,9 @@ func (s *Server) currentWorld(fp string) World {
 }
 
 func fightCopy(f *Fight) *Fight {
+	if f == nil {
+		return nil
+	}
 	c := *f
 	return &c
 }

@@ -67,6 +67,24 @@ type PlayerView interface {
 	Move(fingerprint string, dx, dy int) (Player, bool)
 }
 
+func copyStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func copyQuests(in []Quest) []Quest {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]Quest, len(in))
+	copy(out, in)
+	return out
+}
+
 // copyPlayer deep-copies the mutable bits so callers never hold
 // references to live server state.
 func copyPlayer(p *Player) Player {
@@ -77,7 +95,94 @@ func copyPlayer(p *Player) Player {
 			c.Inventory[k] = v
 		}
 	}
+	c.quests = copyQuests(p.quests)
+	if p.townRef != nil {
+		tr := *p.townRef
+		c.townRef = &tr
+	}
 	return c
+}
+
+func copyTalk(t *Talk) *Talk {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	if t.Lines != nil {
+		cp.Lines = make([]TalkLine, len(t.Lines))
+		for i, line := range t.Lines {
+			cp.Lines[i] = line
+			if line.Quest != nil {
+				q := *line.Quest
+				cp.Lines[i].Quest = &q
+			}
+		}
+	}
+	return &cp
+}
+
+func copyStay(st *Stay) *Stay {
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	cp.Lines = copyStrings(st.Lines)
+	return &cp
+}
+
+func copyShop(sh *Shop) *Shop {
+	if sh == nil {
+		return nil
+	}
+	cp := *sh
+	if sh.Lines != nil {
+		cp.Lines = make([]ShopItem, len(sh.Lines))
+		copy(cp.Lines, sh.Lines)
+	}
+	return &cp
+}
+
+func copyWorld(w World) World {
+	cp := w
+	cp.Tiles = copyStrings(w.Tiles)
+	if w.Dots != nil {
+		cp.Dots = make([]Dot, len(w.Dots))
+		for i, d := range w.Dots {
+			cp.Dots[i] = d
+			cp.Dots[i].Wares = copyStrings(d.Wares)
+		}
+	}
+	return cp
+}
+
+// resultLocked assembles a consistent Result snapshot from live state.
+// Every pointer/slice it returns is an independent copy so callers (UI
+// or tests) can never mutate server state through a Result. Assumes
+// playersMu is held.
+func (s *Server) resultLocked(fp string, p *Player, events []string) Result {
+	w := s.state
+	np := copyPlayer(p)
+	r := Result{
+		Player: np,
+		World:  copyWorld(s.currentWorld(fp)),
+		Quests: copyQuests(np.quests),
+		Events: copyStrings(events),
+	}
+	if w != nil && w.fights != nil {
+		if f, open := w.fights[fp]; open && f != nil {
+			r.Fight = fightCopy(f)
+		}
+	}
+	if sh := s.activeShopFor(p); sh != nil {
+		r.Shop = copyShop(sh)
+	}
+	if talk := s.talks[fp]; talk != nil {
+		r.Talk = copyTalk(talk)
+	}
+	if stay := s.stayMirror(fp); stay != nil {
+		r.Stay = copyStay(stay)
+	}
+	return r
 }
 
 // Join registers (or returns the existing) player for a fingerprint.
@@ -88,6 +193,7 @@ func (s *Server) Join(fingerprint, name string) Player {
 
 	if p, ok := s.players[fingerprint]; ok {
 		p.lastSeen = time.Now()
+		s.resetPlayerForJoinLocked(p)
 		return copyPlayer(p)
 	}
 
@@ -115,15 +221,56 @@ func (s *Server) Join(fingerprint, name string) Player {
 	return copyPlayer(p)
 }
 
+// clearPlayerOverlaysLocked drops every transient per-player session
+// entry (fight, talk, stay/offer, store browse ref). Shared public
+// stores stay mounted for other browsers. Assumes playersMu is held.
+func (s *Server) clearPlayerOverlaysLocked(fp string) {
+	if s.state != nil && s.state.fights != nil {
+		delete(s.state.fights, fp)
+	}
+	delete(s.talks, fp)
+	delete(s.stays, fp)
+	delete(s.stayOffers, fp)
+	delete(s.storeOf, fp)
+}
+
+// resetPlayerForJoinLocked treats an idempotent re-Join as a session
+// takeover: stale overlays/fights drop and a player left inside a town
+// returns to their world anchor before the new session sees them.
+// Assumes playersMu is held.
+func (s *Server) resetPlayerForJoinLocked(p *Player) {
+	if p == nil {
+		return
+	}
+	if p.townRef != nil {
+		p.X, p.Y = p.townRef.ReturnX, p.townRef.ReturnY
+		p.townRef = nil
+	}
+	s.clearPlayerOverlaysLocked(p.Fingerprint)
+	if s.state != nil && s.state.lastEvents != nil {
+		delete(s.state.lastEvents, p.Fingerprint)
+	}
+}
+
+// removePlayerLocked deletes a player and every per-player side table
+// entry, clearing references so nothing outlives leave/reap. Assumes
+// playersMu is held.
+func (s *Server) removePlayerLocked(fp string) {
+	if p := s.players[fp]; p != nil {
+		p.townRef = nil
+	}
+	s.clearPlayerOverlaysLocked(fp)
+	delete(s.players, fp)
+	if s.state != nil && s.state.lastEvents != nil {
+		delete(s.state.lastEvents, fp)
+	}
+}
+
 // Leave removes a player outright (logout / explicit disconnect).
 func (s *Server) Leave(fingerprint string) {
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
-	delete(s.players, fingerprint)
-	delete(s.state.fights, fingerprint)
-	delete(s.talks, fingerprint)
-	delete(s.stays, fingerprint)
-	delete(s.stayOffers, fingerprint)
+	s.removePlayerLocked(fingerprint)
 }
 
 // State implements PlayerView.
@@ -162,29 +309,27 @@ func (s *Server) Interact(fp string, dx, dy int) Result {
 	// order matters: the interact runs FIRST, then the view reads the
 	// nesting state (entering/exiting a town swaps the world in the
 	// same keystroke — the view must not lag a frame behind)
-	np := copyPlayer(s.lockedInteract(p, dx, dy))
-	r := Result{World: s.currentWorld(fp), Player: np}
-	// slice 3: the open talk session (the UI's overlay) + the quest book
-	if talk := s.talks[fp]; talk != nil {
-		r.Talk = talk
-	}
-	if stay := s.stayMirror(fp); stay != nil {
-		r.Stay = stay
-	}
-	r.Quests = append(r.Quests, np.quests...)
-	if f, open := s.state.fights[fp]; open {
-		r.Fight = fightCopy(f)
-	}
-	if sh := s.activeShopFor(p); sh != nil {
-		r.Shop = sh
-	}
-	r.Events = s.state.lastEvents[fp]
-	return r
+	s.lockedInteract(p, dx, dy)
+	return s.resultLocked(fp, p, s.state.lastEvents[fp])
 }
 
-// interact mutates p for the bump attempt; assumes lock held.
+// validStep reports whether (dx, dy) is one cardinal unit step. The UI
+// only ever sends these; rejecting anything else keeps arbitrary
+// integers away from absorb/world-growth and stops diagonal hacks.
+func validStep(dx, dy int) bool {
+	return (dx == 1 || dx == -1) && dy == 0 ||
+		dx == 0 && (dy == 1 || dy == -1)
+}
+
+// lockedInteract mutates p for the bump attempt; assumes lock held.
 func (s *Server) lockedInteract(p *Player, dx, dy int) *Player {
 	w := s.state
+	p.lastSeen = time.Now()
+
+	if !validStep(dx, dy) {
+		w.setEvent(p.Fingerprint, "you can only step one tile at a time")
+		return p
+	}
 
 	// the sleep pin: resting players can't walk (esc climbs out)
 	if s.sleepingLocked(p) {
@@ -227,13 +372,16 @@ func (s *Server) lockedInteract(p *Player, dx, dy int) *Player {
 				merchantName, len(wanderStore().Lines)))
 			return p
 		}
-		s.openFight(p, id)
-		w.setEvent(p.Fingerprint, fmt.Sprintf("bump — the %s turn on you! [a]ttack [c]ast [f]lee", w.enemies[id].Name))
+		// re-read the enemy defensively: a stale/vanished occupant must
+		// never dereference nil or reopen a dead group's fight.
+		if e := w.enemies[id]; e != nil && e.HP > 0 {
+			s.openFight(p, id)
+			w.setEvent(p.Fingerprint, fmt.Sprintf("bump — the %s turn on you! [a]ttack [c]ast [f]lee", e.Name))
+		}
 		return p
 	}
 
 	p.X, p.Y = nx, ny
-	p.lastSeen = time.Now()
 	s.chunkVisit(nx, ny) // the frontier trigger: fresh chunks wake the GM
 	// a step leaves the innkeeper's standing menu and any counter
 	// browse behind
@@ -246,7 +394,10 @@ func (s *Server) lockedInteract(p *Player, dx, dy int) *Player {
 func (s *Server) openFight(p *Player, enemyID int) {
 	w := s.state
 	e := w.enemies[enemyID]
-	if f, open := w.fights[p.Fingerprint]; open && f.EnemyID == enemyID {
+	if e == nil || e.HP <= 0 {
+		return // vanished/dead group: never synthesize a stale duel
+	}
+	if f, open := w.fights[p.Fingerprint]; open && f != nil && f.EnemyID == enemyID {
 		return // still circling the same group
 	}
 	f := &Fight{
@@ -289,7 +440,9 @@ func (s *Server) activeShopFor(p *Player) *Shop {
 	if sh == nil {
 		return nil
 	}
-	return sh.pitchFor(p)
+	// deep copy: the shared counter's Lines must never be mutable via
+	// a returned shop mirror.
+	return copyShop(sh.pitchFor(p))
 }
 
 // Resize implements CombatView: rebuilds the world at the terminal's
@@ -308,6 +461,7 @@ func (s *Server) Command(fp string, cmd string, arg int) Result {
 	if !ok {
 		return Result{}
 	}
+	p.lastSeen = time.Now()
 	w := s.state
 	var events []string
 
@@ -326,24 +480,9 @@ func (s *Server) Command(fp string, cmd string, arg int) Result {
 		}
 	case "stay-decline": // esc on the offer — nothing was ever spent
 		s.declineStay(p)
-	case "noop", "attack", "cast", "flee":
-		if cmd == "noop" {
-			r := Result{Player: copyPlayer(p), World: s.currentWorld(fp)}
-			if f, open := w.fights[fp]; open {
-				r.Fight = fightCopy(f)
-			}
-			if sh := s.activeShopFor(p); sh != nil {
-				r.Shop = sh
-			}
-			if talk := s.talks[fp]; talk != nil {
-				r.Talk = talk
-			}
-			if stay := s.stayMirror(fp); stay != nil {
-				r.Stay = stay
-			}
-			r.Events = w.lastEvents[fp]
-			return r
-		}
+	case "noop":
+		return s.resultLocked(fp, p, w.lastEvents[fp])
+	case "attack", "cast", "flee":
 		events, _ = s.runFight(fp, cmd, w, p)
 	case "buy":
 		events = s.buyFromRef(w, p, arg)
@@ -358,25 +497,7 @@ func (s *Server) Command(fp string, cmd string, arg int) Result {
 		delete(s.storeOf, fp)
 	}
 
-	r := Result{
-		Player: copyPlayer(p),
-		World:  s.currentWorld(fp),
-	}
-	if f, open := w.fights[fp]; open {
-		r.Fight = fightCopy(f)
-	}
-	if sh := s.activeShopFor(p); sh != nil {
-		r.Shop = sh
-	}
-	if talk := s.talks[fp]; talk != nil {
-		r.Talk = talk
-	}
-	if stay := s.stayMirror(fp); stay != nil {
-		r.Stay = stay
-	}
-	r.Quests = append(r.Quests, r.Player.quests...)
-	r.Events = events
-	return r
+	return s.resultLocked(fp, p, events)
 }
 
 // buyFromRef buys from the counter the player is browsing; a stray
@@ -400,11 +521,13 @@ func (s *Server) reapStale(now time.Time) {
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
 	for fp, p := range s.players {
-		if now.Sub(p.lastSeen) > staleAfter {
-			slog.Info("reaping stale player", "fingerprint", fp, "name", p.Name)
-			delete(s.players, fp)
-			delete(s.state.fights, fp)
-			delete(s.storeOf, fp)
+		if p == nil || now.Sub(p.lastSeen) > staleAfter {
+			name := ""
+			if p != nil {
+				name = p.Name
+			}
+			slog.Info("reaping stale player", "fingerprint", fp, "name", name)
+			s.removePlayerLocked(fp)
 		}
 	}
 }
