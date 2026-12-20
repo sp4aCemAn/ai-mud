@@ -1,6 +1,7 @@
 package game
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -152,17 +153,17 @@ func (s *Server) playerFrontier() (*Player, bool) {
 	return nil, false
 }
 
-// gmAnnounce: the one verb the harness slice 1 contract carries — the
-// length cap lives here so a rambling model can't flood event lines.
+// GMAnnounce: the one verb the harness slice 1 contract carries. The
+// shared Announce path sanitizes terminal controls and caps at 200
+// bytes on a UTF-8 rune boundary (never a raw byte slice); this rail
+// only refuses an announcement that sanitizes away to empty so a
+// rambling model can't flood event lines.
 func (s *Server) GMAnnounce(text string) error {
-	text = strings.TrimSpace(strings.Join(strings.Fields(text), " "))
-	if text == "" {
+	clean := sanitizeAnnounce(text)
+	if clean == "" {
 		return fmt.Errorf("empty announcement")
 	}
-	if len(text) > 200 {
-		text = text[:200]
-	}
-	s.Announce(text)
+	s.Announce(clean)
 	return nil
 }
 
@@ -213,17 +214,20 @@ func (s *Server) GMSpawnEnemies(count, level int) error {
 // is real: enterable, talkable, tradeable. Nothing destructive rides
 // this path (raising is additive; removal stays admin-only).
 func (s *Server) GMRaiseVillage(name string) error {
-	name = strings.TrimSpace(strings.Join(strings.Fields(name), " "))
-	if name == "" {
-		return fmt.Errorf("a village needs a name")
+	clean, err := sanitizeDisplayName(name, displayNameMaxRunes)
+	if err != nil {
+		if errors.Is(err, errDisplayNameRequired) {
+			return fmt.Errorf("a village needs a name")
+		}
+		return fmt.Errorf("village name refused: %w", err)
 	}
-	if len([]rune(name)) > 32 {
-		name = string([]rune(name)[:32])
-	}
-	// name collisions: suffix with folk-count flavor and keep going
+	name = clean
+	// name collisions: suffix with folk-count flavor and keep going,
+	// keeping the suffixed name inside the display-name rune cap
 	for _, t := range s.Towns() {
 		if strings.EqualFold(t.Name, name) {
-			name = fmt.Sprintf("%s II", name)
+			base := strings.TrimSpace(TruncateRunes(name, displayNameMaxRunes-len(" II")))
+			name = base + " II"
 		}
 	}
 	x, y, ok := s.GMFrontierSpot()

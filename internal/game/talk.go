@@ -62,12 +62,12 @@ func (s *Server) openTalk(p *Player, t *TownState, i int) {
 			Lines []TalkLine `json:"lines"`
 		}
 		if err := s.narr.NarrDocByKey(context.Background(), sk, &doc); err == nil && len(doc.Lines) > 0 {
-			lines = doc.Lines
+			lines = sanitizeTalkLines(doc.Lines)
 		}
 	}
 	// 2: the authored row payload's npc convo entries
 	if len(lines) == 0 {
-		lines = t.talkLines(i)
+		lines = sanitizeTalkLines(t.talkLines(i))
 		// the commit chain seeds here: an authored convo with no
 		// commits yet becomes revision 1, and every later harness edit
 		// builds on top (restart replays the chain, nothing goes hot)
@@ -128,26 +128,66 @@ func (s *Server) advanceTalk(p *Player) {
 	w.setEvent(p.Fingerprint, fmt.Sprintf("%s nods — the talk ends", talk.Name))
 }
 
+// sanitizeTalkLines is the read-path defense for authored/narrated
+// conversations: strip controls/escapes and cap each line, dropping
+// lines that sanitize away to empty so a hostile seed can't display.
+func sanitizeTalkLines(lines []TalkLine) []TalkLine {
+	if len(lines) == 0 {
+		return nil
+	}
+	out := make([]TalkLine, 0, len(lines))
+	for _, line := range lines {
+		text := sanitizeFreeText(line.Text, displayTextMaxRunes)
+		if text == "" {
+			continue
+		}
+		clean := line
+		clean.Text = text
+		if line.Quest != nil {
+			q := sanitizeQuestSpec(*line.Quest)
+			clean.Quest = &q
+		}
+		out = append(out, clean)
+	}
+	return out
+}
+
+// sanitizeQuestSpec is the read-path defense for quest text fields.
+func sanitizeQuestSpec(q QuestSpec) QuestSpec {
+	q.Title = sanitizeFreeText(q.Title, displayTextMaxRunes)
+	q.Objective = sanitizeFreeText(q.Objective, displayTextMaxRunes)
+	q.Target = sanitizeFreeText(q.Target, displayNameMaxRunes)
+	return q
+}
+
 // grantQuest: one active copy per title (the giver's line is the
 // source; re-talk refreshes nothing yet — slice 6's policy).
 func (s *Server) grantQuest(p *Player, q *QuestSpec) {
+	if q == nil {
+		return
+	}
+	clean := sanitizeQuestSpec(*q)
+	if clean.Title == "" || clean.Target == "" {
+		slog.Warn("quest refused: empty title or target after sanitization", "fp", p.Fingerprint)
+		return
+	}
 	for _, have := range p.quests {
-		if have.Title == q.Title {
-			s.state.setEvent(p.Fingerprint, fmt.Sprintf("%q still stands", q.Title))
+		if have.Title == clean.Title {
+			s.state.setEvent(p.Fingerprint, fmt.Sprintf("%q still stands", clean.Title))
 			return
 		}
 	}
-	need := q.Count
+	need := clean.Count
 	if need < 1 {
 		need = 1
 	}
 	p.quests = append(p.quests, Quest{
-		Title: q.Title, Objective: q.Objective, Target: q.Target,
-		Need: need, Coins: q.RewardCoins, XP: q.RewardXP,
+		Title: clean.Title, Objective: clean.Objective, Target: clean.Target,
+		Need: need, Coins: clean.RewardCoins, XP: clean.RewardXP,
 	})
 	s.state.setEvent(p.Fingerprint, fmt.Sprintf("%q — task accepted: %s the %s (x%d)",
-		q.Title, verbFor(q.Objective), q.Target, need))
-	slog.Info("quest granted", "title", q.Title, "fp", p.Fingerprint)
+		clean.Title, verbFor(clean.Objective), clean.Target, need))
+	slog.Info("quest granted", "title", clean.Title, "fp", p.Fingerprint)
 }
 
 // questKill: one kill of a named enemy group jumps every matching

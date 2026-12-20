@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
@@ -83,10 +85,17 @@ type TileEdit struct {
 // validateVillageData enforces the no-collision namespace rule at
 // tool-write time: every data.items entry's ID must be namespaced by
 // the row's own town name ("<town>:<thing>"). Rejected rows never
-// reach buildTown, so nothing can shadow at read time.
+// reach buildTown, so nothing can shadow at read time. It also rejects
+// unsafe/over-long authored text in items, NPC names, talk lines and
+// quest specs (controls, ESC/ANSI/OSC, invalid UTF-8, empty names).
 func validateVillageData(name string, payload json.RawMessage) error {
 	var d struct {
 		Items []ItemSpec `json:"items"`
+		NPCs  []struct {
+			Type  string     `json:"type"`
+			Name  string     `json:"name"`
+			Convo []TalkLine `json:"convo"`
+		} `json:"npcs"`
 	}
 	if err := json.Unmarshal(payload, &d); err != nil {
 		return fmt.Errorf("village data is malformed: %w", err)
@@ -94,6 +103,88 @@ func validateVillageData(name string, payload json.RawMessage) error {
 	for _, it := range d.Items {
 		if !isLocalItemID(name, it.ID) {
 			return fmt.Errorf("local item %q must be namespaced as %s:<thing>", it.ID, name)
+		}
+		if err := validateDisplayText("item id", it.ID, displayTextMaxRunes, true); err != nil {
+			return fmt.Errorf("local item %q: %w", it.ID, err)
+		}
+		if err := validateDisplayText("item name", it.Name, displayTextMaxRunes, true); err != nil {
+			return fmt.Errorf("local item %q: %w", it.ID, err)
+		}
+		if err := validateDisplayText("item description", it.Desc, displayTextMaxRunes, false); err != nil {
+			return fmt.Errorf("local item %q: %w", it.ID, err)
+		}
+	}
+	for _, npc := range d.NPCs {
+		if _, err := sanitizeDisplayName(npc.Name, displayNameMaxRunes); err != nil {
+			return fmt.Errorf("npc name: %w", err)
+		}
+		if err := validateDisplayText("npc type", npc.Type, displayNameMaxRunes, false); err != nil {
+			return err
+		}
+		for i, line := range npc.Convo {
+			if err := validateDisplayText("convo text", line.Text, displayTextMaxRunes, true); err != nil {
+				return fmt.Errorf("npc %q convo line %d: %w", npc.Name, i, err)
+			}
+			if line.Quest != nil {
+				if err := validateQuestText(*line.Quest); err != nil {
+					return fmt.Errorf("npc %q convo line %d quest: %w", npc.Name, i, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateQuestText rejects unsafe/empty/over-long quest text fields at
+// tool-write time. Numeric bounds and objective whitelisting live in the
+// quest/economy packages' surfaces.
+func validateQuestText(q QuestSpec) error {
+	if err := validateDisplayText("quest title", q.Title, displayTextMaxRunes, true); err != nil {
+		return err
+	}
+	if err := validateDisplayText("quest objective", q.Objective, displayTextMaxRunes, true); err != nil {
+		return err
+	}
+	return validateDisplayText("quest target", q.Target, displayNameMaxRunes, true)
+}
+
+// cleanObjectName validates/normalizes an authored placement label.
+// Edit rows carry an optional free label; all other kinds require a
+// non-empty, control-free, bounded display name.
+func cleanObjectName(kind, name string) (string, error) {
+	if kind == storage.ObjectEdit && strings.TrimSpace(name) == "" {
+		return "", nil
+	}
+	return sanitizeDisplayName(name, displayNameMaxRunes)
+}
+
+// validateTerrainTiles validates an edit row's tile deltas: a non-empty
+// bounded list, each glyph exactly one safe non-control rune.
+func validateTerrainTiles(raw json.RawMessage) error {
+	var deltas []struct {
+		X int    `json:"x"`
+		Y int    `json:"y"`
+		G string `json:"g"`
+	}
+	if err := json.Unmarshal(raw, &deltas); err != nil {
+		return fmt.Errorf("edit tiles are malformed: %w", err)
+	}
+	if len(deltas) == 0 {
+		return errors.New("edit needs tiles ({x,y,g} deltas)")
+	}
+	if len(deltas) > maxTerrainEditTiles {
+		return fmt.Errorf("too many terrain edits (max %d)", maxTerrainEditTiles)
+	}
+	for i, d := range deltas {
+		if !utf8.ValidString(d.G) {
+			return fmt.Errorf("tile edit %d glyph is not valid UTF-8", i)
+		}
+		glyph := []rune(d.G)
+		if len(glyph) != 1 {
+			return fmt.Errorf("tile edit %d glyph must be one character", i)
+		}
+		if unicode.IsControl(glyph[0]) {
+			return fmt.Errorf("tile edit %d glyph contains a control character", i)
 		}
 	}
 	return nil
@@ -106,18 +197,25 @@ func (s *Server) PlaceObject(spec ObjectSpec) (ObjectSummary, error) {
 	if !storage.KnownObjectKind(spec.Kind) {
 		return ObjectSummary{}, fmt.Errorf("unknown kind %q", spec.Kind)
 	}
-	if strings.TrimSpace(spec.Name) == "" && spec.Kind != storage.ObjectEdit {
-		return ObjectSummary{}, errors.New("name required")
+	name, err := cleanObjectName(spec.Kind, spec.Name)
+	if err != nil {
+		return ObjectSummary{}, err
 	}
-	if spec.Kind == storage.ObjectEdit && len(spec.Tiles) == 0 {
-		return ObjectSummary{}, errors.New("edit needs tiles ({x,y,g} deltas)")
+	spec.Name = name
+	if spec.Kind == storage.ObjectEdit {
+		if len(spec.Tiles) == 0 {
+			return ObjectSummary{}, errors.New("edit needs tiles ({x,y,g} deltas)")
+		}
+		if err := validateTerrainTiles(spec.Tiles); err != nil {
+			return ObjectSummary{}, err
+		}
 	}
 	if spec.Kind == storage.ObjectVillage {
 		data := spec.Data
 		if data == nil {
 			data = json.RawMessage(`{}`)
 		}
-		if err := validateVillageData(strings.TrimSpace(spec.Name), data); err != nil {
+		if err := validateVillageData(spec.Name, data); err != nil {
 			return ObjectSummary{}, err
 		}
 	}
@@ -207,7 +305,11 @@ func (s *Server) UpdateObject(id int64, patch ObjectPatch) (ObjectSummary, error
 	row := s.objects[idx]
 	oldRow := row
 	if patch.Name != nil {
-		row.Name = *patch.Name
+		clean, err := cleanObjectName(row.Kind, *patch.Name)
+		if err != nil {
+			return ObjectSummary{}, err
+		}
+		row.Name = clean
 	}
 	if patch.Radius != nil {
 		row.Radius = *patch.Radius
@@ -215,11 +317,16 @@ func (s *Server) UpdateObject(id int64, patch ObjectPatch) (ObjectSummary, error
 	if patch.Tiles != nil {
 		row.Tiles = *patch.Tiles
 	}
+	if row.Kind == storage.ObjectEdit && patch.Tiles != nil {
+		if err := validateTerrainTiles(row.Tiles); err != nil {
+			return ObjectSummary{}, err
+		}
+	}
 	if patch.Data != nil {
 		row.Payload = *patch.Data
 	}
 	if row.Kind == storage.ObjectVillage && oldRow.Kind == storage.ObjectVillage {
-		if err := validateVillageData(strings.TrimSpace(row.Name), row.Payload); err != nil {
+		if err := validateVillageData(row.Name, row.Payload); err != nil {
 			return ObjectSummary{}, err
 		}
 	}

@@ -67,7 +67,9 @@ func townWalkable(t *TownState, x, y int) bool {
 // patches applied over the base plate, NPC dots projected walkable.
 func buildTown(o storage.WorldObject) *TownState {
 	tw, th := townDims(o)
-	t := &TownState{ID: o.ID, Name: o.Name, TW: tw, TH: th,
+	t := &TownState{ID: o.ID,
+		Name: sanitizeFreeText(o.Name, displayNameMaxRunes),
+		TW:   tw, TH: th,
 		Tiles: make([]string, th)}
 
 	// base plate: walkable floor, fenced by walls on the rim
@@ -135,16 +137,19 @@ func buildTown(o storage.WorldObject) *TownState {
 
 	t.NPCConvo = make(map[string][]TalkLine)
 	for _, npc := range payload.NPCs {
-		name := npc.Name
+		// defense-in-depth for authored/persisted rows: tool-write
+		// validation rejects unsafe names, older rows sanitize here.
+		name := sanitizeFreeText(npc.Name, displayNameMaxRunes)
 		if name == "" {
-			name = npc.Type
+			name = sanitizeFreeText(npc.Type, displayNameMaxRunes)
 		}
+		role := sanitizeFreeText(npc.Type, displayNameMaxRunes)
 		x, y := npc.X, npc.Y
 		if !townWalkable(t, x, y) {
 			x, y = townFreeSpot(t, npc.X, npc.Y)
 		}
 		dot := Dot{X: x, Y: y, Kind: "npc_town",
-			Role: npc.Type, Name: name, Count: 1}
+			Role: role, Name: name, Count: 1}
 		// unknown authored refs never land (a GM typo must never
 		// block a town); the counter just shows less
 		for _, ref := range npc.Wares {
