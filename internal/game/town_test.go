@@ -25,16 +25,33 @@ func gateTownRow(t *testing.T, id int64, name string, homeX, homeY int) storage.
 func TestBuildTownLayout(t *testing.T) {
 	tc := buildTown(gateTownRow(t, 7, "ashfen", 50, 20))
 
-	// deterministic fixed rect walled on the rim
+	// deterministic fixed rect walled on the entire rim except the
+	// single west-rim exit doorway.
 	if tc.TW < 11 || tc.TH < 5 { // the clamp floor
 		t.Fatalf("town dims: %dx%d", tc.TW, tc.TH)
 	}
-	if tc.Tiles[0][0] == ',' && tc.Tiles[len(tc.Tiles)-1][0] == ',' {
-		t.Fatalf("rim must be walled: %q / %q", tc.Tiles[0], tc.Tiles[len(tc.Tiles)-1])
+	if got := tc.Tiles[0]; got != strings.Repeat("╬", tc.TW) {
+		t.Fatalf("north rim not walled: %q", got)
+	}
+	if got := tc.Tiles[tc.TH-1]; got != strings.Repeat("╬", tc.TW) {
+		t.Fatalf("south rim not walled: %q", got)
 	}
 	// the doorway pair: Exit on the rim, Entry one inside, both land
-	if tc.ExitX != 0 || tc.ExitY != tc.TH/2 || tc.EntryX != 1 {
+	if tc.ExitX != 0 || tc.ExitY != tc.TH/2 || tc.EntryX != 1 || tc.EntryY != tc.TH/2 {
 		t.Fatalf("doorways: entry(%d,%d) exit(%d,%d)", tc.EntryX, tc.EntryY, tc.ExitX, tc.ExitY)
+	}
+	for y := 1; y < tc.TH-1; y++ {
+		row := []rune(tc.Tiles[y])
+		if row[tc.TW-1] != '╬' {
+			t.Fatalf("east rim row %d not walled: %q", y, tc.Tiles[y])
+		}
+		if y == tc.ExitY {
+			if row[0] != '=' {
+				t.Fatalf("exit doorway at (%d,%d) = %q, want '='", tc.ExitX, y, string(row[0]))
+			}
+		} else if row[0] != '╬' {
+			t.Fatalf("west rim row %d not walled: %q", y, tc.Tiles[y])
+		}
 	}
 	if !townWalkable(tc, tc.EntryX, tc.EntryY) || !townWalkable(tc, tc.ExitX+1, tc.ExitY) {
 		t.Fatal("doorway tiles must be walkable")
@@ -64,8 +81,10 @@ func TestTownEnterExitRoundtrip(t *testing.T) {
 		s.absorbInto(gx, gy, 1, 1)
 		w = s.state
 	}
-	s.PlaceObject(ObjectSpec{Kind: storage.ObjectEdit, Name: "gate",
-		Tiles: json.RawMessage(`[{"x":` + strconv.Itoa(gx) + `,"y":` + strconv.Itoa(gy) + `,"g":"町"}]`)})
+	if _, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectEdit, Name: "gate",
+		Tiles: json.RawMessage(`[{"x":` + strconv.Itoa(gx) + `,"y":` + strconv.Itoa(gy) + `,"g":"町"}]`)}); err != nil {
+		t.Fatalf("paint town gate edit: %v", err)
+	}
 
 	// walk to the door: teleport-safe (walk back to spawn, spawn just by
 	// putting the player adjacent). Cheaper: set the position directly.
@@ -80,8 +99,10 @@ func TestTownEnterExitRoundtrip(t *testing.T) {
 	if p.townRef == nil || p.townRef.TownID != 7 {
 		t.Fatalf("player should be inside town 7: %+v", p.townRef)
 	}
-	if p.X != 1 || p.Y != 0 { // Entry is materialized inside
-		_ = p // entry coords asserted in TownView test
+	tc := s.townOrBuild(7)
+	if p.X != tc.EntryX || p.Y != tc.EntryY {
+		t.Fatalf("player materialized at (%d,%d), want entry (%d,%d)",
+			p.X, p.Y, tc.EntryX, tc.EntryY)
 	}
 
 	// the town view shape: small rect, NPC dots present
@@ -115,54 +136,129 @@ func TestTownEnterExitRoundtrip(t *testing.T) {
 }
 
 func TestTownCoPresenceAndFightBlock(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "crowd", Seed: 20260909, WW: WorldW, WH: WorldH})
-	s.Join("fpA", "guest")
-	s.Join("fpB", "guest")
+	s := NewServerWorld(WorldSpec{Name: "crowd", Seed: testWorldSeed, WW: WorldW, WH: WorldH})
+	s.Join("fpA", "Ada")
+	s.Join("fpB", "Bo")
 	row := gateTownRow(t, 11, "harborgate", 30, 10)
 	s.registerTown(row)
 
-	// both enter through the door directly
+	// both enter through the door directly; the entry spread keeps them
+	// on distinct tiles rather than stacking.
 	s.enterTown(s.players["fpA"], 11)
 	s.enterTown(s.players["fpB"], 11)
+	a, b := s.players["fpA"], s.players["fpB"]
+	tc := s.townOrBuild(11)
+	if a.townRef == nil || a.townRef.TownID != 11 || b.townRef == nil || b.townRef.TownID != 11 {
+		t.Fatalf("players did not enter town 11: A=%+v B=%+v", a.townRef, b.townRef)
+	}
+	if a.X == b.X && a.Y == b.Y {
+		t.Fatalf("enterTown stacked players at (%d,%d)", a.X, a.Y)
+	}
 
-	// co-presence: A's town view composites B's dot (shared room)
+	// Put them on known walkable non-door, non-NPC tiles for the
+	// co-presence + same-tile blocking checks.
+	s.playersMu.Lock()
+	a.X, a.Y = tc.EntryX, tc.EntryY
+	b.X, b.Y = tc.EntryX+1, tc.EntryY
+	s.playersMu.Unlock()
+
+	// co-presence: each view composites the other player's dot at their
+	// actual tile.
 	viewA := s.TownView("fpA", 11)
-	found := false
+	foundB := false
 	for _, d := range viewA.Dots {
-		if d.Kind == "player_town" && d.Name == "guest" {
-			found = true
+		if d.Kind == "player_town" && d.Name == "Bo" && d.X == b.X && d.Y == b.Y {
+			foundB = true
 		}
 	}
-	if !found {
-		t.Fatalf("co-presence dot missing from A's town view: %+v", viewA.Dots)
+	if !foundB {
+		t.Fatalf("Bo's co-presence dot missing/wrong in Ada's view (%d,%d): %+v",
+			b.X, b.Y, viewA.Dots)
+	}
+	viewB := s.TownView("fpB", 11)
+	foundA := false
+	for _, d := range viewB.Dots {
+		if d.Kind == "player_town" && d.Name == "Ada" && d.X == a.X && d.Y == a.Y {
+			foundA = true
+		}
+	}
+	if !foundA {
+		t.Fatalf("Ada's co-presence dot missing/wrong in Bo's view (%d,%d): %+v",
+			a.X, a.Y, viewB.Dots)
 	}
 
-	// two players can't stand on the same town tile
-	s.Move("fpB", 1, 0) // B steps east while A stands at the entry
-	a, b := s.players["fpA"], s.players["fpB"]
-	if a.X == b.X && a.Y == b.Y {
-		t.Fatalf("players stacked at (%d,%d)", a.X, a.Y)
+	// B stepping west onto A's tile is blocked (occupancy), not stacked.
+	bStartX, bStartY := b.X, b.Y
+	if _, ok := s.Move("fpB", -1, 0); !ok {
+		t.Fatal("blocked town step should still report ok")
+	}
+	if b.X != bStartX || b.Y != bStartY {
+		t.Fatalf("players stacked on the same town tile: B moved to (%d,%d), A at (%d,%d)",
+			b.X, b.Y, a.X, a.Y)
+	}
+	if ev := lastEventFor(s, "fpB"); !strings.Contains(ev, "Ada stands in your way") {
+		t.Fatalf("same-tile block event missing: %q", ev)
+	}
+	// A free neighbouring tile still moves.
+	if _, ok := s.Move("fpB", 1, 0); !ok {
+		t.Fatal("free town step failed")
+	}
+	if b.X != bStartX+1 || b.Y != bStartY {
+		t.Fatalf("free town step landed at (%d,%d), want (%d,%d)",
+			b.X, b.Y, bStartX+1, bStartY)
 	}
 }
 
 func inTown(p *Player) bool { return p.townRef != nil }
 
 func TestEnterBlockedMidFight(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "duel", Seed: 20260909, WW: WorldW, WH: WorldH})
+	s := NewServerWorld(WorldSpec{Name: "duel", Seed: testWorldSeed, WW: WorldW, WH: WorldH})
+	s.DebugFlattenWorld()
 	s.Join("fp", "guest")
-	w := s.state
-	// open a real fight
-	p := s.players["fp"]
-	w.fights[p.Fingerprint] = &Fight{EnemyID: 1, Name: "wights", PlayerHP: p.HP}
-	townID := s.townRows[7]
-	_ = townID
 
-	x0, y0 := p.X, p.Y
-	if _, ok := s.Move("fp", 1, 0); !ok {
-		t.Fatal("move")
+	sum := s.WorldSummary("")
+	doorX, doorY := sum.SpawnX+1, sum.SpawnY
+	// A real registered village door immediately east of the player.
+	village, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectVillage, Name: "duelhold", Radius: 4,
+		X: &doorX, Y: &doorY, Data: json.RawMessage(`{"npcs":[]}`),
+	})
+	if err != nil {
+		t.Fatalf("place village: %v", err)
 	}
-	if p.X != x0 || p.Y != y0 {
-		t.Fatalf("the fight should pin the player: moved to (%d,%d)", p.X, p.Y)
+	if got := s.townAt(doorX, doorY); got != village.ID {
+		t.Fatalf("village door not registered: townAt=%d want %d", got, village.ID)
+	}
+	// A real enemy directly north opens a genuine fight on bump; the
+	// player stays on spawn, adjacent to the door.
+	enemyX, enemyY := sum.SpawnX, sum.SpawnY-1
+	if _, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{
+		Name: "duel wights", Count: 1, Level: 1, X: &enemyX, Y: &enemyY,
+	}); err != nil {
+		t.Fatalf("spawn enemy: %v", err)
+	}
+	if _, ok := s.Move("fp", 0, -1); !ok {
+		t.Fatal("move into enemy failed")
+	}
+	if res := s.Command("fp", "noop", 0); res.Fight == nil {
+		t.Fatal("bump did not open a real fight")
+	}
+	p, _ := s.State("fp")
+	x0, y0 := p.X, p.Y
+
+	if _, ok := s.Move("fp", 1, 0); !ok {
+		t.Fatal("move toward door should report ok")
+	}
+	got, _ := s.State("fp")
+	if got.X != x0 || got.Y != y0 {
+		t.Fatalf("the fight should pin the player: moved to (%d,%d) from (%d,%d)",
+			got.X, got.Y, x0, y0)
+	}
+	if got.townRef != nil {
+		t.Fatalf("a mid-fight step onto the door entered the town: %+v", got.townRef)
+	}
+	if ev := lastEventFor(s, "fp"); !strings.Contains(ev, "fight holds you") {
+		t.Fatalf("mid-fight door bump event wrong: %q", ev)
 	}
 }
 
@@ -202,20 +298,27 @@ func TestTownEnterRoundtripPlacedFromTool(t *testing.T) {
 }
 
 func TestGatesSurviveGrowth(t *testing.T) {
-	// the ghost in the live world: a village door painted at boot is
-	// wiped when the plane GROWS (the absorb rebuilds rows) — every
-	// claimed gate must re-paint after growth
-	s := NewServerWorld(WorldSpec{Name: "grow gate", Seed: 20260909, WW: WorldW, WH: WorldH})
+	// A village row registered just beyond the served rect has no tile
+	// yet (tileAt is water/off-rect). Growth to include it must re-stamp
+	// its door from the registry itself — not merely preserve a tile that
+	// happened to be painted before growth.
+	s := NewServerWorld(WorldSpec{Name: "grow gate", Seed: testWorldSeed, WW: WorldW, WH: WorldH})
 	w := s.state
 	row := gateTownRow(t, 7, "farhold", WorldW+20, WorldH+8)
 	s.registerTown(row)
-	s.paintGate(row)
-	if w.tileAt(row.HomeX, row.HomeY) != tileGate {
-		t.Fatal("door not painted pre-growth")
+	if got := w.tileAt(row.HomeX, row.HomeY); got != tileWater {
+		t.Fatalf("fixture door should be outside the served rect pre-growth, got %q", string(got))
 	}
 	s.absorbInto(row.HomeX+5, row.HomeY+5, 1, 1)
-	if w.tileAt(row.HomeX, row.HomeY) != tileGate {
-		t.Fatalf("growth wiped the village door at (%d,%d)", row.HomeX, row.HomeY)
+	if !w.inRect(row.HomeX, row.HomeY) {
+		t.Fatalf("growth did not absorb the village anchor (%d,%d)", row.HomeX, row.HomeY)
+	}
+	if got := w.tileAt(row.HomeX, row.HomeY); got != tileGate {
+		t.Fatalf("growth did not re-paint the registered village door at (%d,%d): %q",
+			row.HomeX, row.HomeY, string(got))
+	}
+	if tid := s.townAt(row.HomeX, row.HomeY); tid != 7 {
+		t.Fatalf("grown door resolves to town %d, want 7", tid)
 	}
 }
 

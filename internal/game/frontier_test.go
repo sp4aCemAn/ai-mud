@@ -266,7 +266,7 @@ func TestGMSpawnEnemiesDefersPastCapAndIsDeterministic(t *testing.T) {
 }
 
 func TestSpawnEnemyGroupOccupancyGatesAndNegativeAnchor(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	s.DebugFlattenWorld()
 	// Negative/just-outside anchors now absorb (bounded) before the
 	// walkability check, so negative coordinates work on the plane.

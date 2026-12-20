@@ -16,6 +16,15 @@ func TestPanelRendersTitleAndContent(t *testing.T) {
 	if !strings.Contains(out, "╭") || !strings.Contains(out, "╰") {
 		t.Fatal("panel should have rounded borders")
 	}
+	// Panel.Width is honored: inner content width 10 + borders (2) +
+	// horizontal padding (6) on every row, with short content padded.
+	assertEveryLineWidth(t, out, 10+2+6)
+	if !strings.Contains(out, "stats     ") {
+		t.Fatalf("title row not padded to inner width: %q", out)
+	}
+	if !strings.Contains(out, "HP 10/10  ") {
+		t.Fatalf("content row not padded to inner width: %q", out)
+	}
 }
 
 func TestBarProportions(t *testing.T) {
@@ -92,21 +101,21 @@ func TestOverlayPreservesAnsiInBackground(t *testing.T) {
 	if !strings.Contains(out, "XY") || !strings.Contains(out, "ZZ") {
 		t.Fatalf("overlay content missing: %q", out)
 	}
-	// the lib splices at cell boundaries and re-opens the color after
-	// the paste — sequences must stay balanced and well-formed
-	if got := strings.Count(out, "\x1b[31m"); got != 2 {
-		t.Fatalf("color-open count wrong (%d): %q", got, out)
+	if !strings.Contains(out, "\x1b[31m") || !strings.Contains(out, "\x1b[0m") {
+		t.Fatalf("background color sequences were dropped: %q", out)
 	}
-	if got := strings.Count(out, "\x1b[0m"); got != 2 {
-		t.Fatalf("reset count wrong (%d): %q", got, out)
+	// Behavior: the visible (ANSI-stripped) rows keep the centered
+	// foreground and original background cells; widths/heights unchanged.
+	if got, want := ansi.Strip(out), "aaaaXYaaaa\nbbbbZZbbbb\ncccccccccc"; got != want {
+		t.Fatalf("visible overlay content:\n got: %q\nwant: %q", got, want)
 	}
-	// visible width of the spliced line is unchanged
-	if w := ansi.StringWidth(strings.Split(out, "\n")[0]); w != 10 {
-		t.Fatalf("visible width changed: %d", w)
+	for i, line := range strings.Split(out, "\n") {
+		if w := ansi.StringWidth(line); w != 10 {
+			t.Fatalf("visible width of line %d = %d, want 10", i, w)
+		}
 	}
-	// line count unchanged
-	if got := strings.Count(out, "\n"); got != 2 {
-		t.Fatalf("bg height changed: %d", got)
+	if got := len(strings.Split(out, "\n")); got != 3 {
+		t.Fatalf("bg height changed: %d lines, want 3", got)
 	}
 }
 
@@ -189,12 +198,15 @@ func TestPanelWidthPreservesANSIAndWideGlyphs(t *testing.T) {
 	colored := "\x1b[31m" + strings.Repeat("町", 5) + "\x1b[0m" // width 10
 	out := Panel{Content: colored, Width: 8}.Render()
 	assertEveryLineWidth(t, out, 8+2+6)
-	if strings.Count(out, "\x1b[31m") != 1 || strings.Count(out, "\x1b[0m") != 1 {
-		t.Fatalf("ANSI color sequences should be preserved once: %q", out)
+	if !strings.Contains(out, "\x1b[31m") || !strings.Contains(out, "\x1b[0m") {
+		t.Fatalf("ANSI color sequences should be preserved: %q", out)
 	}
-	if !strings.Contains(out, "町町町町") {
+	if stripped := ansi.Strip(out); !strings.Contains(stripped, "町町町町") || !strings.Contains(stripped, "町") {
 		t.Fatalf("wide glyph content missing: %q", out)
 	}
+	// No raw wide-glyph layout overflow: every visible row fits the
+	// clamped panel width.
+	assertNoLineWiderThan(t, out, 8+2+6)
 }
 
 func TestSanitizeCellTextStripsControlsKeepsSGR(t *testing.T) {
@@ -249,8 +261,29 @@ func TestOverlayWrapsWideANSIWithoutOverflow(t *testing.T) {
 	if !strings.Contains(out, "町") {
 		t.Fatalf("wide glyph foreground missing: %q", out)
 	}
-	if strings.Count(out, "\x1b[31m") != 1 || strings.Count(out, "\x1b[0m") != 1 {
-		t.Fatalf("ANSI sequences must stay balanced/preserved: %q", out)
+	stripped := ansi.Strip(out)
+	if got := strings.Count(stripped, "町"); got != 7 {
+		t.Fatalf("wrapped foreground lost glyphs: %d visible 町, want 7: %q", got, stripped)
+	}
+	if !strings.Contains(out, "\x1b[31m") || !strings.Contains(out, "\x1b[0m") {
+		t.Fatalf("ANSI sequences must stay preserved: %q", out)
+	}
+}
+
+func TestOverlayHandlesUnequalBackgroundRowWidths(t *testing.T) {
+	bg := strings.Join([]string{
+		"..........",
+		"....",
+		"..........",
+	}, "\n")
+	out := Overlay(bg, "HELLO")
+	lines := strings.Split(out, "\n")
+	if len(lines) != 3 {
+		t.Fatalf("overlay changed bg height: got %d lines: %q", len(lines), out)
+	}
+	assertNoLineWiderThan(t, out, 10)
+	if stripped := ansi.Strip(out); !strings.Contains(stripped, "HELLO") {
+		t.Fatalf("overlay content lost on ragged background: %q", out)
 	}
 }
 

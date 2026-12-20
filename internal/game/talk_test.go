@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -96,28 +97,52 @@ func TestTalkPayloadConvoGrantsQuest(t *testing.T) {
 
 func TestQuestKillTracksAndCompletes(t *testing.T) {
 	s, p, _ := enterTalkTown(t)
+	coinsBefore, xpBefore := p.Coins, p.XP
 	s.grantQuest(p, &QuestSpec{Title: "the lamps", Objective: "kill",
 		Target: "test wights", Count: 2, RewardCoins: 20, RewardXP: 30})
+
+	// A non-target kill before any progress counts nothing and pays nothing.
+	s.questKill(p, "carrion ghouls")
+	if p.quests[0].Have != 0 || p.quests[0].Done {
+		t.Fatalf("stray kill advanced bounty: %+v", p.quests[0])
+	}
+	if p.Coins != coinsBefore || p.XP != xpBefore {
+		t.Fatalf("stray kill paid out: coins %d->%d xp %d->%d",
+			coinsBefore, p.Coins, xpBefore, p.XP)
+	}
+
+	// First target kill: progress 1/2, no partial reward.
 	s.questKill(p, "test wights")
 	if p.quests[0].Done || p.quests[0].Have != 1 {
-		t.Fatalf("progress: %+v", p.quests[0])
+		t.Fatalf("progress after first kill: %+v", p.quests[0])
 	}
-	coinsBefore := p.Coins
+	if p.Coins != coinsBefore || p.XP != xpBefore {
+		t.Fatalf("partial quest paid early: coins %d->%d xp %d->%d",
+			coinsBefore, p.Coins, xpBefore, p.XP)
+	}
+
+	// Second target kill completes and pays exact coins + xp once.
 	s.questKill(p, "test wights")
-	if !p.quests[0].Done {
-		t.Fatal("the bounty should complete on the second kill")
+	if !p.quests[0].Done || p.quests[0].Have != 2 {
+		t.Fatalf("the bounty should complete on the second kill: %+v", p.quests[0])
 	}
 	if p.Coins != coinsBefore+20 {
-		t.Fatalf("reward: %d (want +%d)", p.Coins, 20)
+		t.Fatalf("coin reward: %d (want %d)", p.Coins, coinsBefore+20)
 	}
-	if p.XP == 0 {
-		t.Fatal("xp reward missing")
+	if p.XP != xpBefore+30 {
+		t.Fatalf("xp reward: %d (want %d)", p.XP, xpBefore+30)
 	}
-	// non-target kills count nothing
-	before := p.quests[0].Have
+
+	// Non-target and repeat target kills after completion pay nothing more.
+	coinsDone, xpDone := p.Coins, p.XP
+	s.questKill(p, "test wights")
 	s.questKill(p, "carrion ghouls")
-	if p.quests[0].Have != before {
-		t.Fatal("a stray kill jumped the bounty")
+	if p.Coins != coinsDone || p.XP != xpDone {
+		t.Fatalf("completed quest paid twice: coins %d->%d xp %d->%d",
+			coinsDone, p.Coins, xpDone, p.XP)
+	}
+	if p.quests[0].Have != 2 {
+		t.Fatalf("completed quest progress drifted: %+v", p.quests[0])
 	}
 }
 
@@ -165,7 +190,7 @@ func waitTalkLines(t *testing.T, s *Server, fp string, match func(*Talk) bool) *
 		if time.Now().After(deadline) {
 			t.Fatalf("talk %q never hydrated to expected narration", fp)
 		}
-		time.Sleep(2 * time.Millisecond)
+		runtime.Gosched()
 	}
 }
 
@@ -462,6 +487,33 @@ func TestTalkSeedPolicyPreservesExistingNarrationAndHandlesErrors(t *testing.T) 
 		}
 	})
 
+	t.Run("seed recheck read failure marks nothing and keeps fallback", func(t *testing.T) {
+		s, p, tc := enterTalkTown(t)
+		n := newTestNarrStore()
+		key := narrKey(s.worldID(), 7, "Rosie")
+		var mu sync.Mutex
+		reads := 0
+		n.preRead = func(context.Context) error {
+			mu.Lock()
+			reads++
+			call := reads
+			mu.Unlock()
+			if call == 2 {
+				return errors.New("recheck read failed")
+			}
+			return nil
+		}
+		s.AttachNarrStore(n)
+		openRosie(t, s, p, tc)
+		waitNarrIdle(t, s, n)
+		if n.putCount() != 0 || n.hasDoc(key) {
+			t.Fatalf("failed seed recheck still wrote: puts=%d hasDoc=%v", n.putCount(), n.hasDoc(key))
+		}
+		if got := firstLine(s); got != "the lamps died at the crossroads three nights back" {
+			t.Fatalf("authored fallback lost after recheck failure: %q", got)
+		}
+	})
+
 	t.Run("seed recheck adopts a raced GM tip instead of overwriting", func(t *testing.T) {
 		s, p, tc := enterTalkTown(t)
 		n := newTestNarrStore()
@@ -496,6 +548,85 @@ func TestTalkSeedPolicyPreservesExistingNarrationAndHandlesErrors(t *testing.T) 
 			t.Fatalf("raced GM tip clobbered: %q", raw)
 		}
 	})
+}
+
+// bumpTownNPC places the player on a free cardinal neighbour of name
+// and bumps through the public Interact path (real inTownInteract).
+func bumpTownNPC(t *testing.T, s *Server, p *Player, tc *TownState, name string) Result {
+	t.Helper()
+	dx, dy := npcXY(t, tc, name)
+	for _, d := range [][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+		nx, ny := dx+d[0], dy+d[1]
+		if !townWalkable(tc, nx, ny) || isTownDoorTile(tc, nx, ny) {
+			continue
+		}
+		occupied := false
+		for _, dot := range tc.Dots {
+			if dot.X == nx && dot.Y == ny {
+				occupied = true
+			}
+		}
+		if occupied {
+			continue
+		}
+		s.playersMu.Lock()
+		p.X, p.Y = nx, ny
+		s.playersMu.Unlock()
+		res := s.Interact(p.Fingerprint, -d[0], -d[1])
+		if res.Player.X != nx || res.Player.Y != ny {
+			t.Fatalf("bump at %s moved the player to (%d,%d)", name, res.Player.X, res.Player.Y)
+		}
+		return res
+	}
+	t.Fatalf("no free tile adjacent to %q in %+v", name, tc.Dots)
+	return Result{}
+}
+
+// TestTalkBumpAndCommandDispatch drives the real bump/Interact entry and
+// Command dispatch instead of calling private openTalk/advanceTalk.
+func TestTalkBumpAndCommandDispatch(t *testing.T) {
+	s, p, tc := enterTalkTown(t)
+
+	// Chatter has canned two-line talk: bump opens it, Command advances
+	// and closes with no quest.
+	bump := bumpTownNPC(t, s, p, tc, "Chatter")
+	if bump.Talk == nil || bump.Talk.Name != "Chatter" || len(bump.Talk.Lines) == 0 {
+		t.Fatalf("Chatter bump did not open talk: %+v", bump.Talk)
+	}
+	adv := s.Command("fp", "talk-advance", 0)
+	if adv.Talk == nil {
+		t.Fatal("first talk-advance closed a multi-line convo too early")
+	}
+	adv = s.Command("fp", "talk-advance", 0)
+	if adv.Talk != nil || len(p.quests) != 0 {
+		t.Fatalf("completed canned talk state wrong: talk=%+v quests=%+v", adv.Talk, p.quests)
+	}
+
+	// Rosie: bump, close via Command talk-close -> no quest.
+	res := bumpTownNPC(t, s, p, tc, "Rosie")
+	if res.Talk == nil || res.Talk.Name != "Rosie" || len(res.Talk.Lines) != 2 {
+		t.Fatalf("Rosie bump did not open authored talk: %+v", res.Talk)
+	}
+	closed := s.Command("fp", "talk-close", 0)
+	if closed.Talk != nil || len(p.quests) != 0 {
+		t.Fatalf("talk-close still granted/changed state: talk=%+v quests=%+v", closed.Talk, p.quests)
+	}
+
+	// Rosie again: two Command advances grant the tail quest exactly once.
+	if res := bumpTownNPC(t, s, p, tc, "Rosie"); res.Talk == nil {
+		t.Fatal("Rosie re-bump did not open talk")
+	}
+	first := s.Command("fp", "talk-advance", 0)
+	if first.Talk == nil || len(p.quests) != 0 {
+		t.Fatalf("after line 1: talk=%+v quests=%+v", first.Talk, p.quests)
+	}
+	second := s.Command("fp", "talk-advance", 0)
+	if second.Talk != nil {
+		t.Fatalf("talk should close after final line: %+v", second.Talk)
+	}
+	if len(second.Quests) != 1 || second.Quests[0].Title != "the lamps of rosie" || second.Quests[0].Need != 2 {
+		t.Fatalf("bump/Command quest grant wrong: %+v", second.Quests)
+	}
 }
 
 func TestTalkCloseNoGrantAndDoneQuestTalkFlow(t *testing.T) {

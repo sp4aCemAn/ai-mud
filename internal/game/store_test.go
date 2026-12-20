@@ -235,7 +235,7 @@ func TestServerCreationAndCatalogReadsConcurrent(t *testing.T) {
 }
 
 func TestGlobalPotionBuyDropUseConsistent(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.Join("fp", "guest")
 	s.playersMu.Lock()

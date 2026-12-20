@@ -3,7 +3,6 @@ package game
 import (
 	"encoding/json"
 	"strings"
-
 	"testing"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
@@ -12,31 +11,8 @@ import (
 // Slice 5 in-package pins: the town store counter. The dot IS the
 // broker — buildTown lifts the row's authored wares onto the storekeep
 // dot; the bump opens the PUBLIC store (store-keyed sessions, many
-// players browse concurrently); buys run the shared Store.buyFrom.
-
-func storeTownRow(t *testing.T) storage.WorldObject {
-	t.Helper()
-	return storage.WorldObject{
-		ID: 9, Kind: storage.ObjectVillage, Name: "supplyhold",
-		HomeX: 50, HomeY: 12, Radius: 4,
-		Payload: json.RawMessage(`{
-			"items":[{"id":"supplyhold:emberblade","name":"ember blade",
-			          "desc":"cuts warm","price":22,"kind":"gear","effect":"atk:+3"}],
-			"npcs":[
-				{"type":"storekeep","name":"Vex","x":4,"y":3,
-				 "wares":["potion:dark","supplyhold:emberblade"]},
-				{"type":"storekeep","name":"Empty Marta","x":8,"y":2,
-				 "wares":["nowhere:ghostref"]},
-				{"type":"villager","name":"Mira","x":6,"y":5}
-			]}`),
-	}
-}
-
-func bumpDot(t *testing.T, s *Server, dx, dy int) {
-	t.Helper()
-	p := s.players["fp"]
-	s.lockedInteract(p, dx, dy)
-}
+// players browse concurrently); buys run the shared Store.buyFrom
+// through the public Command path.
 
 // npcXY reads where buildTown actually landed a roster dot (the sheet
 // anchor is only preferred — townFreeSpot may have moved it).
@@ -52,83 +28,81 @@ func npcXY(t *testing.T, tc *TownState, name string) (int, int) {
 }
 
 func TestTownStoreAuthoredWares(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "supplyworld", Seed: 20260909, WW: WorldW, WH: WorldH})
-	s.Join("fp", "guest")
-	p := s.players["fp"]
-	s.registerTown(storeTownRow(t))
-	s.enterTown(p, 9)
-
+	s, _ := newSupplyholdWorld(t)
+	p := joinTown(t, s, "fp", "guest", 9)
 	tc := s.townOrBuild(9)
 
 	// stand next to Vex wherever buildTown landed him
 	vx, vy := npcXY(t, tc, "Vex")
 	forceTownLand(tc, vx-1, vy)
+	forceTownLand(tc, vx-2, vy)
 	p.Coins = 50
 	p.X, p.Y = vx-1, vy
-	s.lockedInteract(p, 1, 0)
-
-	sh := s.activeShopFor(p)
+	res := s.Interact("fp", 1, 0)
+	sh := res.Shop
 	if sh == nil {
-		t.Fatalf("the storekeep bump must open the counter")
+		t.Fatalf("the storekeep bump must open the counter: %+v", res.Events)
 	}
 	if sh.Keeper != "Vex" || sh.Town != "supplyhold" {
 		t.Fatalf("counter identity: %+v", sh)
 	}
 	if len(sh.Lines) != 2 {
-		t.Fatalf("authored waresLINE count: %+v", sh.Lines)
+		t.Fatalf("authored wares line count: %+v", sh.Lines)
 	}
 	if sh.Lines[1].Ref != "supplyhold:emberblade" || sh.Lines[1].Price != 22 {
 		t.Fatalf("local item didn't resolve: %+v", sh.Lines[1])
 	}
 
-	// the third line (a gear buy) applies the registry effect
-	events := s.buyFromRef(s.state, p, 2)
-	if len(events) == 0 {
+	// the second line (a gear buy) applies the registry effect via Command
+	buy := s.Command("fp", "buy", 2)
+	if len(buy.Events) == 0 {
 		t.Fatal("buy produced no line")
 	}
-	if p.Coins != 28 || p.Atk != startAtk+3 {
-		t.Fatalf("gear buy: coins=%d atk=%d", p.Coins, p.Atk)
+	if buy.Shop == nil {
+		t.Fatal("buying must keep the counter mounted")
+	}
+	if buy.Player.Coins != 28 || buy.Player.Atk != startAtk+3 {
+		t.Fatalf("gear buy: coins=%d atk=%d", buy.Player.Coins, buy.Player.Atk)
+	}
+	got, _ := s.State("fp")
+	if got.Coins != 28 {
+		t.Fatalf("buy did not persist player state: coins=%d", got.Coins)
 	}
 
 	// a step away dismisses the counter (the store itself stays put)
 	forceTownLand(tc, vx-2, vy)
-	if np := s.lockedInteract(p, -1, 0); np.X != vx-2 || np.Y != vy {
-		t.Fatalf("walk should have been plain stepping (%d,%d)", np.X, np.Y)
+	walk := s.Interact("fp", -1, 0)
+	if walk.Player.X != vx-2 || walk.Player.Y != vy {
+		t.Fatalf("walk should have been plain stepping (%d,%d)", walk.Player.X, walk.Player.Y)
 	}
-	if s.activeShopFor(p) != nil {
-		t.Fatal("walking away must clear the browsing ref")
+	if walk.Shop != nil || s.activeShopFor(p) != nil {
+		t.Fatal("walking away must clear the browsing ref and Shop mirror")
+	}
+	if len(s.stores) == 0 {
+		t.Fatal("public store object should remain mounted for other browsers")
 	}
 }
 
 func TestTownStoreEmptyCounterFallsToTalk(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "supplyworld", Seed: 20260909, WW: WorldW, WH: WorldH})
-	s.Join("fp", "guest")
-	s.registerTown(storeTownRow(t))
-	s.enterTown(s.players["fp"], 9)
-	p := s.players["fp"]
+	s, _ := newSupplyholdWorld(t)
+	p := joinTown(t, s, "fp", "guest", 9)
 	tc := s.townOrBuild(9)
 	mx, my := npcXY(t, tc, "Empty Marta")
 	forceTownLand(tc, mx-1, my)
 	p.X, p.Y = mx-1, my
-	s.lockedInteract(p, 1, 0)
-	if s.activeShopFor(p) != nil {
+	res := s.Interact("fp", 1, 0)
+	if res.Shop != nil || s.activeShopFor(p) != nil {
 		t.Fatal("a storekeep with no resolvable wares must not mount a counter")
 	}
-	if s.talks["fp"] == nil {
+	if s.talks["fp"] == nil || res.Talk == nil {
 		t.Fatal("the empty storekeep still talks (the canned pool)")
 	}
 }
 
 func TestTownStorePublicSessions(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "supplyworld", Seed: 20260909, WW: WorldW, WH: WorldH})
-	s.Join("a", "punch")
-	s.Join("b", "counter")
-	s.registerTown(storeTownRow(t))
-	s.enterTown(s.players["a"], 9)
-	s.enterTown(s.players["b"], 9)
-	pa := s.players["a"]
-	pb := s.players["b"]
-
+	s, _ := newSupplyholdWorld(t)
+	pa := joinTown(t, s, "a", "punch", 9)
+	pb := joinTown(t, s, "b", "counter", 9)
 	tc := s.townOrBuild(9)
 	ax, ay := npcXY(t, tc, "Vex")
 	forceTownLand(tc, ax-1, ay)
@@ -139,25 +113,37 @@ func TestTownStorePublicSessions(t *testing.T) {
 	pb.Coins = 50
 	pa.X, pa.Y = ax-1, ay
 	pb.X, pb.Y = ax+1, ay
-	s.lockedInteract(pa, 1, 0)
-	s.lockedInteract(pb, -1, 0)
+	ra := s.Interact("a", 1, 0)
+	rb := s.Interact("b", -1, 0)
+	if ra.Shop == nil || rb.Shop == nil {
+		t.Fatalf("both bumps should mount the counter: a=%+v b=%+v", ra.Shop, rb.Shop)
+	}
 
 	if ka, kb := s.storeOf["a"], s.storeOf["b"]; ka == "" || ka != kb {
 		t.Fatalf("both should browse the SAME public counter: %q / %q", ka, kb)
 	}
-	// the store is one object; buying is per-player
-	s.buyFromRef(s.state, pa, 1)
-	if pa.Coins != 38 || pb.Coins != 50 {
-		t.Fatalf("buy is per-fingerprint: a=%d b=%d", pa.Coins, pb.Coins)
+	// the store is one object; buying is per-player via Command
+	buy := s.Command("a", "buy", 1)
+	if buy.Player.Coins != 38 || buy.Shop == nil {
+		t.Fatalf("buy a: coins=%d shop=%v", buy.Player.Coins, buy.Shop != nil)
 	}
-	if s.stores[s.storeOf["b"]] == nil {
+	s.playersMu.Lock()
+	bCoins := s.players["b"].Coins
+	bStoreMounted := s.stores[s.storeOf["b"]] != nil
+	s.playersMu.Unlock()
+	if bCoins != 50 {
+		t.Fatalf("buy is per-fingerprint: b coins=%d", bCoins)
+	}
+	if !bStoreMounted {
 		t.Fatal("b's mounted store vanished while browsing")
+	}
+	if bResult := s.Command("b", "noop", 0); bResult.Shop == nil {
+		t.Fatal("b no longer sees the shared counter")
 	}
 }
 
 func TestTownStoreNamespaceRejected(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "supplyworld", Seed: 20260909, WW: WorldW, WH: WorldH})
-	s.Join("fp", "guest")
+	s := newTestWorld(t, "supplyworld")
 	x, y := 50, 12
 	// an unprefixed local item must never leave the tools API
 	if _, err := s.PlaceObject(ObjectSpec{
@@ -166,109 +152,190 @@ func TestTownStoreNamespaceRejected(t *testing.T) {
 	}); err == nil {
 		t.Fatal("a non-namespaced local item must be rejected at tool time")
 	}
+	if len(s.Objects()) != 0 {
+		t.Fatalf("rejected village persisted rows: %+v", s.Objects())
+	}
 }
 
-// TestTownStorePatchRefreshesCounter: a tool PATCH to the village row
-// retires the warm counter — the next bump re-opens the FRESH wares
-// (the stale-authored lines never outlive the row).
+// TestTownStorePatchRefreshesCounter: a real tool PATCH (UpdateObject)
+// to the village row persists the new payload, retires the warm counter,
+// evicts the nested player, and the next bump re-opens the FRESH wares.
 func TestTownStorePatchRefreshesCounter(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "supplyworld", Seed: 20260909, WW: WorldW, WH: WorldH})
+	fs := newFakeStore(9)
+	s := fs.startWorld(t, 9)
+	s.DebugFlattenWorld()
 	s.Join("fp", "guest")
+	sum := s.WorldSummary("")
+	doorX, doorY := sum.SpawnX+2, sum.SpawnY
+	row := storeTownRow(t)
+	obj, err := s.PlaceObject(ObjectSpec{
+		Kind: storage.ObjectVillage, Name: "supplyhold", Radius: 4,
+		X: &doorX, Y: &doorY, Data: append(json.RawMessage(nil), row.Payload...),
+	})
+	if err != nil {
+		t.Fatalf("place village: %v", err)
+	}
+	if obj.ID <= 0 {
+		t.Fatalf("persisted village missing store id: %+v", obj)
+	}
+	// Enter through the real claimed door.
+	s.playersMu.Lock()
 	p := s.players["fp"]
-	s.registerTown(storeTownRow(t))
-	s.enterTown(p, 9)
-
-	tc := s.townOrBuild(9)
+	p.X, p.Y = doorX-1, doorY
+	s.playersMu.Unlock()
+	if _, ok := s.Move("fp", 1, 0); !ok {
+		t.Fatal("move through village door failed")
+	}
+	if s.DebugTownRef("fp") == nil {
+		t.Fatal("player did not nest in placed village")
+	}
+	tc := s.townOrBuild(obj.ID)
 	vx, vy := npcXY(t, tc, "Vex")
-	forceTownLand(tc, vx-1, vy)
-	forceTownLand(tc, vx+1, vy)
-	p.X, p.Y = vx-1, vy
-	s.lockedInteract(p, 1, 0)
-	if sh := s.activeShopFor(p); sh == nil || len(sh.Lines) != 2 {
-		t.Fatalf("initial counter: %+v", s.activeShopFor(p))
+	snap, _ := s.State("fp")
+	snap.X, snap.Y = vx-1, vy
+	s.DebugSetPlayer("fp", snap)
+	initial := s.Interact("fp", 1, 0)
+	if initial.Shop == nil || len(initial.Shop.Lines) != 2 {
+		t.Fatalf("initial counter: %+v", initial.Shop)
+	}
+	oldKey := s.storeOf["fp"]
+	if oldKey == "" {
+		t.Fatal("initial counter did not set storeOf")
 	}
 
-	// PATCH the row: the wares shrink to one ref; the stale counter
-	// must retire (the store session drops along the warm TownState)
-	fresh := storeTownRow(t)
-	fresh.Payload = json.RawMessage(`{
+	// PATCH through the real tool surface: wares shrink to one ref.
+	freshPayload := json.RawMessage(`{
 		"npcs":[{"type":"storekeep","name":"Vex","x":4,"y":3,
 		         "wares":["potion:dark"]}]}`)
-	s.registerTown(fresh)
-	_ = s.townOrBuild(9) // the fresh builds
+	updated, err := s.UpdateObject(obj.ID, ObjectPatch{Data: &freshPayload})
+	if err != nil {
+		t.Fatalf("UpdateObject village PATCH: %v", err)
+	}
+	if updated.ID != obj.ID || updated.Name != "supplyhold" {
+		t.Fatalf("update readback wrong: %+v", updated)
+	}
+	var persisted struct {
+		NPCs []struct {
+			Wares []string `json:"wares"`
+		} `json:"npcs"`
+	}
+	if err := json.Unmarshal(fs.rows[obj.ID].Payload, &persisted); err != nil {
+		t.Fatalf("patched payload not persisted as JSON: %v (raw=%s)", err, fs.rows[obj.ID].Payload)
+	}
+	if len(persisted.NPCs) != 1 || len(persisted.NPCs[0].Wares) != 1 ||
+		persisted.NPCs[0].Wares[0] != "potion:dark" {
+		t.Fatalf("patched payload content wrong: %s", fs.rows[obj.ID].Payload)
+	}
 
-	// the old browsing ref is gone; a re-bump mounts the fresh counter
-	if sh := s.activeShopFor(p); sh != nil {
-		t.Fatalf("the stale counter must have retired: %+v", sh)
+	// The stale counter and browsing ref retired; the player was evicted
+	// back to the world anchor.
+	if s.storeOf["fp"] != "" {
+		t.Fatalf("stale storeOf survived PATCH: %q", s.storeOf["fp"])
 	}
-	s.Command("fp", "noop", 0)
-	if s.activeShopFor(p) != nil {
-		t.Fatal("stale browsing ref survived the row refresh")
+	if s.stores[oldKey] != nil {
+		t.Fatalf("stale counter %q survived PATCH", oldKey)
 	}
-	p.X, p.Y = vx-1, vy
-	s.lockedInteract(p, 1, 0)
-	sh := s.activeShopFor(p)
-	if sh == nil || len(sh.Lines) != 1 || sh.Lines[0].Ref != "potion:dark" {
-		t.Fatalf("the fresh counter must carry 1 line: %+v", sh)
+	noop := s.Command("fp", "noop", 0)
+	if noop.Shop != nil {
+		t.Fatalf("stale shop mirror resurrected: %+v", noop.Shop)
+	}
+	if gotTown := s.DebugTownRef("fp"); gotTown != nil {
+		t.Fatalf("player stayed nested in patched town: %+v", gotTown)
+	}
+
+	// Re-enter the rebuilt town and re-bump: fresh one-line counter.
+	if _, ok := s.Move("fp", 1, 0); !ok {
+		t.Fatal("re-enter rebuilt village failed")
+	}
+	if s.DebugTownRef("fp") == nil {
+		t.Fatal("player did not re-enter rebuilt village")
+	}
+	tc2 := s.townOrBuild(obj.ID)
+	vx2, vy2 := npcXY(t, tc2, "Vex")
+	snap, _ = s.State("fp")
+	snap.X, snap.Y = vx2-1, vy2
+	s.DebugSetPlayer("fp", snap)
+	fresh := s.Interact("fp", 1, 0)
+	if fresh.Shop == nil || len(fresh.Shop.Lines) != 1 || fresh.Shop.Lines[0].Ref != "potion:dark" {
+		t.Fatalf("the fresh counter must carry 1 line: %+v", fresh.Shop)
 	}
 }
 
-// TestTownStoreUnsortableGearVoice: an authored gear effect the
-// registry can't carry is refused with the vendor line — the coin
-// never quietly vanishes (no silent no-op buys).
+// TestTownStoreUnsortableGearRefused: an authored gear effect the
+// registry can't carry is refused with the vendor line via Command —
+// the coin never quietly vanishes (no silent no-op buys).
 func TestTownStoreUnsortableGearRefused(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "supplyworld", Seed: 20260909, WW: WorldW, WH: WorldH})
-	s.Join("fp", "guest")
-	p := s.players["fp"]
+	s := newTestWorld(t, "supplyworld")
 	row := storeTownRow(t)
+	row.ID = 10
+	row.Name = "legacyhold"
 	row.Payload = json.RawMessage(`{
-		"items":[{"id":"supplyhold:strangecauldron","name":"cauldron",
+		"items":[{"id":"legacyhold:strangecauldron","name":"cauldron",
 		          "desc":"largely decorative","price":9,"kind":"gear","effect":"luck:+2"}],
 		"npcs":[{"type":"storekeep","name":"Vex","x":4,"y":3,
-		         "wares":["supplyhold:strangecauldron"]}]}`)
+		         "wares":["legacyhold:strangecauldron"]}]}`)
 	s.registerTown(row)
-	s.enterTown(p, 9)
-	tc := s.townOrBuild(9)
+	p := joinTown(t, s, "fp", "guest", 10)
+	tc := s.townOrBuild(10)
 	vx, vy := npcXY(t, tc, "Vex")
 	forceTownLand(tc, vx-1, vy)
 	p.Coins = 20
 	p.X, p.Y = vx-1, vy
-	s.lockedInteract(p, 1, 0)
-	events := s.buyFromRef(s.state, p, 1)
-	if p.Coins != 20 {
-		t.Fatalf("the refusal must return the coin: %d", p.Coins)
+	bump := s.Interact("fp", 1, 0)
+	if bump.Shop == nil || len(bump.Shop.Lines) != 1 {
+		t.Fatalf("legacy gear counter missing: %+v", bump.Shop)
 	}
-	if len(events) == 0 || !strings.Contains(events[0], "beyond this counter's smith") {
-		t.Fatalf("refusal voice: %v", events)
+	res := s.Command("fp", "buy", 1)
+	if res.Player.Coins != 20 {
+		t.Fatalf("the refusal must return the coin: %d", res.Player.Coins)
+	}
+	if len(res.Events) == 0 || !strings.Contains(res.Events[0], "beyond this counter's smith") {
+		t.Fatalf("refusal voice: %v", res.Events)
 	}
 }
 
-// TestDoorTileRejectsHostileAnchor: an enemy-group placement on a
-// town-claimed 町 is a tool-time reject — the enemy dot composites
-// OVER the gate glyph (the door renders as an enemy while its tile
-// data stays honest), so the surface must never author that shape.
+// TestDoorTileRejectsHostileAnchor: every hostile placement family on a
+// town-claimed 町 is a tool-time reject; plain tiles still accept.
 func TestDoorTileRejectsHostileAnchor(t *testing.T) {
-	s := NewServerWorld(WorldSpec{Name: "supplyworld", Seed: 20260909, WW: WorldW, WH: WorldH})
-	s.Join("fp", "guest")
-	// a village row paints its own 町 door at the anchor
-	s.registerTown(storeTownRow(t)) // supplyhold at (50,12) → gate there
-	s.paintGate(storeTownRow(t))    // the register alone is registry-only; paint is the door
+	s, row := newSupplyholdWorld(t)
+	s.DebugFlattenWorld()
+	s.paintGate(row)
 	if s.state.tileAt(50, 12) != tileGate {
-		t.Fatalf("gate should have painted: %q", s.state.tileAt(50, 12))
+		t.Fatalf("gate should have painted: %q", string(s.state.tileAt(50, 12)))
 	}
-	if _, err := s.PlaceObject(ObjectSpec{
-		Kind: storage.ObjectEnemyGroup, Name: "door squatter",
-		X: intPtr(50), Y: intPtr(12),
-		Data: json.RawMessage(`{"count":1,"level":1}`),
-	}); err == nil {
-		t.Fatal("an enemy anchor on a town-claimed door must reject")
+	if got := s.townAt(50, 12); got != row.ID {
+		t.Fatalf("door resolution = %d, want %d", got, row.ID)
 	}
-	// a non-door tile still takes the placement (no over-reach)
-	if _, err := s.PlaceObject(ObjectSpec{
-		Kind: storage.ObjectEnemyGroup, Name: "plain squatter",
-		X: intPtr(40), Y: intPtr(12),
-		Data: json.RawMessage(`{"count":1,"level":1}`),
-	}); err != nil {
-		t.Fatalf("plain anchor rejected: %v", err)
+
+	hostile := []struct {
+		kind string
+		data json.RawMessage
+	}{
+		{storage.ObjectEnemyGroup, json.RawMessage(`{"count":1,"level":1}`)},
+		{storage.ObjectMerchant, nil},
+		{storage.ObjectNPCGroup, nil},
+	}
+	for i, hc := range hostile {
+		t.Run(hc.kind, func(t *testing.T) {
+			if _, err := s.PlaceObject(ObjectSpec{
+				Kind: hc.kind, Name: "door squatter",
+				X: intPtr(50), Y: intPtr(12), Data: hc.data,
+			}); err == nil {
+				t.Fatalf("%s anchor on a town-claimed door must reject", hc.kind)
+			} else if !strings.Contains(err.Error(), "town door claims that tile") {
+				t.Fatalf("%s door rejection text changed: %v", hc.kind, err)
+			}
+			// A non-door tile still takes the placement (no over-reach).
+			plainX, plainY := 30+i, 12
+			if _, err := s.PlaceObject(ObjectSpec{
+				Kind: hc.kind, Name: "plain squatter",
+				X: &plainX, Y: &plainY, Data: hc.data,
+			}); err != nil {
+				t.Fatalf("%s plain anchor rejected: %v", hc.kind, err)
+			}
+		})
+	}
+	if got := len(s.Objects()); got != len(hostile) {
+		t.Fatalf("door rejections persisted rows: got %d objects, want %d", got, len(hostile))
 	}
 }
