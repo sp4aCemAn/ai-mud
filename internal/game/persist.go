@@ -10,6 +10,22 @@ import (
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
 
+// Bounds for replaying persisted rows safely. Game mirrors storage's
+// JSON/radius validation so a malformed/legacy row can never turn into
+// an unbounded allocation or town-size overflow.
+const (
+	maxReplayObjectJSONBytes = 256 << 10
+	maxReplayObjectRadius    = 64
+	projectProbeRadius       = 32
+)
+
+// terrainDelta is one authored terrain patch tile in a kind=edit row.
+type terrainDelta struct {
+	X int    `json:"x"`
+	Y int    `json:"y"`
+	G string `json:"g"`
+}
+
 // WorldSpec is one loaded persisted world: identity + authored content.
 // The game never opens SQL itself — main.go fetches the active world
 // and hands the record here. With no record the server falls back to
@@ -26,7 +42,17 @@ type WorldSpec struct {
 
 // NewServerWorld boots the world from a persisted record: deterministic
 // terrain from the record's seed, content replayed from world_objects.
+// Persisted dims are clamped to the same bounds storage enforces before
+// any terrain allocation, and malformed rows are normalized/skipped.
 func NewServerWorld(w WorldSpec) *Server {
+	ww, wh := dim(w.WW, MinW, MaxW), dim(w.WH, MinH, MaxH)
+	if ww != w.WW || wh != w.WH {
+		slog.Warn("persisted world dimensions out of range — clamped",
+			"name", w.Name,
+			"requested", fmt.Sprintf("%dx%d", w.WW, w.WH),
+			"clamped", fmt.Sprintf("%dx%d", ww, wh))
+		w.WW, w.WH = ww, wh
+	}
 	s := &Server{
 		sessions:  make(map[string]Session),
 		tickEvery: 500 * time.Millisecond,
@@ -35,12 +61,31 @@ func NewServerWorld(w WorldSpec) *Server {
 		loaded:    &w,
 	}
 	spawnWorldBase(s, w.Seed, w.WW, w.WH)
-	s.objects = append(s.objects, w.Objects...)
+
+	// Copy/sanitize persisted rows before replay: unknown kinds are
+	// logged and skipped, radius is clamped to storage's [0,64], and the
+	// rest is left for the per-row safe decoders in replay.
+	objects := make([]storage.WorldObject, 0, len(w.Objects))
+	for _, o := range w.Objects {
+		if !storage.KnownObjectKind(o.Kind) {
+			slog.Warn("skipping persisted world object with unknown kind",
+				"kind", o.Kind, "id", o.ID, "name", o.Name)
+			continue
+		}
+		if o.Radius < 0 {
+			o.Radius = 0
+		}
+		if o.Radius > maxReplayObjectRadius {
+			o.Radius = maxReplayObjectRadius
+		}
+		objects = append(objects, o)
+	}
+	s.objects = objects
 	s.replayContent()
 	s.landSpawnRing()
 	s.seedSettled() // the boot rect starts settled; the frontier opens beyond
 	slog.Info("persisted world loaded", "name", w.Name, "seed", w.Seed,
-		"size", fmt.Sprintf("%dx%d", w.WW, w.WH), "objects", len(w.Objects))
+		"size", fmt.Sprintf("%dx%d", w.WW, w.WH), "objects", len(s.objects))
 	return s
 }
 
@@ -48,19 +93,21 @@ func NewServerWorld(w WorldSpec) *Server {
 // content: dots come from either replayContent (persisted worlds) or
 // populateDefaultWorld (the classic seed-env flow). The base board is
 // the first slice of the infinite chunk plane (same generator the
-// absorb path uses — seams never break).
+// absorb path uses — seams never break). Dimensions are clamped before
+// genBoard allocates, and an all-water result carves a walkable spawn
+// so region-based placement can never panic on an empty region.
 func spawnWorldBase(s *Server, seed int64, ww, wh int) {
+	ww, wh = dim(ww, MinW, MaxW), dim(wh, MinH, MaxH)
 	r := rand.New(rand.NewSource(seed))
+	cache := make(map[chunkKey][]string)
 	w := &worldState{
 		ww:        ww,
 		wh:        wh,
 		wx0:       0,
 		wy0:       0,
 		seed:      seed,
-		chunks:    make(map[chunkKey][]string),
-		spawnX:    0,
-		spawnY:    0,
-		tiles:     genBoard(nil, seed, ww, wh),
+		chunks:    cache,
+		tiles:     genBoard(cache, seed, ww, wh),
 		region:    nil,
 		enemies:   make(map[int]*Enemy),
 		fights:    make(map[string]*Fight),
@@ -69,25 +116,22 @@ func spawnWorldBase(s *Server, seed int64, ww, wh int) {
 	}
 	s.state = w
 
-	// spawn: keep the walkable region's centroid dot (pickSpawn logic
-	// over the same glyphs the finite board used; region local==abs —
-	// the base board is anchored at 0,0)
-	if cells := mainRegion(w.tiles); len(cells) > 0 {
-		cx, cy := 0, 0
-		for _, c := range cells {
-			cx += c[0]
-			cy += c[1]
-		}
-		cx, cy = cx/len(cells), cy/len(cells)
-		sx, sy, bestd := cells[0][0], cells[0][1], 1<<30
-		for _, c := range cells {
-			if d := abs(c[0]-cx) + abs(c[1]-cy); d < bestd {
-				sx, sy, bestd = c[0], c[1], d
+	hadLand := len(mainRegion(w.tiles)) > 0
+	sx, sy := pickSpawn(w.tiles, w.ww, w.wh)
+	sx, sy = sx+w.wx0, sy+w.wy0
+	if !hadLand {
+		// Degenerate all-water world: guarantee a walkable spawn.
+		if !w.walkableAt(sx, sy) {
+			if !w.setTileAbsolute(sx, sy, tileField) {
+				sx, sy = w.wx0, w.wy0
+				_ = w.setTileAbsolute(sx, sy, tileField)
 			}
 		}
-		w.spawnX, w.spawnY = sx, sy
+		slog.Warn("world generated all water — carved a walkable spawn",
+			"seed", seed, "spawn", fmt.Sprintf("%d,%d", sx, sy))
 	}
-	w.region = mainRegion(w.tiles)
+	w.spawnX, w.spawnY = sx, sy
+	w.recomputeRegion(sx, sy)
 }
 
 // replayContent re-places authored objects on the CURRENT terrain:
@@ -116,6 +160,9 @@ func (s *Server) replayContentReared(base uint64) {
 	}
 	s.regenCount = 0 // the record's seed is authoritative from here
 	w := s.state
+	if w == nil {
+		return
+	}
 
 	if base > w.version {
 		w.version = base
@@ -131,6 +178,11 @@ func (s *Server) replayContentReared(base uint64) {
 		}
 	}
 
+	// Expand the served rect within a safe bound for authored negative
+	// (or just-outside) anchors/edits first, so they replay at their real
+	// absolute coordinates instead of being skipped or relocated.
+	s.expandReplayBounds(w)
+
 	// terrain is the infinite chunk plane (fixed by the seed) — no tile
 	// regen happens anymore; the record's dims were the BOOT rect.
 	w.enemies = map[int]*Enemy{}
@@ -144,31 +196,37 @@ func (s *Server) replayContentReared(base uint64) {
 			s.registerTown(o)
 		}
 	}
-	// the record's spawn only wins when it's still walkable on the
-	// chunk plane (the tile look changed when the plane replaced the
-	// finite generator — a stale spawn coordinate may be water now)
-	if spec.SpawnX > 0 || spec.SpawnY > 0 {
-		if w.walkableAt(spec.SpawnX, spec.SpawnY) {
-			w.spawnX, w.spawnY = spec.SpawnX, spec.SpawnY
-		} else {
-			sx, sy := pickSpawn(w.tiles, w.ww, w.wh)
-			w.spawnX, w.spawnY = sx, sy
-			slog.Warn("persisted spawn lands in water — using the region centroid",
-				"spawn", fmt.Sprintf("%d,%d", w.spawnX, w.spawnY))
-		}
-	}
 
-	// first pass: terrain edits (they can open or close tiles), then the
-	// village door marks land on top so gates always win.
+	// first pass: terrain edits (they can open or close tiles, including
+	// negative absolute coords), then village door marks land on top so
+	// gates always win.
 	for _, o := range s.objects {
 		if o.Kind == storage.ObjectEdit {
-			s.applyTerrainEdit(o)
+			_ = s.applyTerrainEditRow(w, o)
 		}
 	}
 	for _, o := range s.objects {
 		if o.Kind == storage.ObjectVillage {
-			s.paintGate(o)
+			w.stampGateTile(o.HomeX, o.HomeY)
 		}
+	}
+	for _, o := range s.townRows {
+		if o.Kind == storage.ObjectVillage {
+			w.stampGateTile(o.HomeX, o.HomeY)
+		}
+	}
+
+	// Validate/repair the persisted spawn now that edits are applied:
+	// bounds-check it against the clamped record dims and walkability,
+	// falling back to the main-region centroid (carving on all-water).
+	s.resolveReplaySpawn(w, spec)
+	w.recomputeRegion(w.spawnX, w.spawnY)
+	if !w.walkableAt(w.spawnX, w.spawnY) {
+		if !w.setTileAbsolute(w.spawnX, w.spawnY, tileField) {
+			w.spawnX, w.spawnY = w.wx0, w.wy0
+			_ = w.setTileAbsolute(w.spawnX, w.spawnY, tileField)
+		}
+		w.recomputeRegion(w.spawnX, w.spawnY)
 	}
 	w.changed()
 
@@ -232,50 +290,305 @@ func (s *Server) replayContentReared(base uint64) {
 			f.EnemyMaxHP = e.MaxHP
 		}
 	}
+	s.dropInvalidFightsLocked()
+}
+
+// expandReplayBounds grows the served rect (chunk-wise, bounded per
+// side) to include authored anchors/terrain-edit coordinates that sit
+// just outside the boot rect, including negative coordinates. Coordinates
+// farther than maxAbsorbExtend are ignored (apply/project stay bounded).
+func (s *Server) expandReplayBounds(w *worldState) {
+	if w == nil {
+		return
+	}
+	var points [][2]int
+	for _, o := range s.objects {
+		if o.Kind == storage.ObjectEdit {
+			deltas, err := decodeTerrainDeltas(o.Tiles)
+			if err != nil {
+				continue // applyTerrainEditRow logs/skips malformed rows
+			}
+			for _, d := range deltas {
+				points = append(points, [2]int{d.X, d.Y})
+			}
+			continue
+		}
+		points = append(points, [2]int{o.HomeX, o.HomeY})
+	}
+	s.expandWorldBounds(w, points)
+}
+
+// expandWorldBounds grows the served rect in whole chunks (bounded to
+// maxAbsorbExtend per side) to include every requested point that is
+// within that safe reach. It preserves old rows verbatim and reports
+// whether the rect changed.
+func (s *Server) expandWorldBounds(w *worldState, points [][2]int) bool {
+	if w == nil || w.ww <= 0 || w.wh <= 0 || len(w.tiles) == 0 || len(points) == 0 {
+		return false
+	}
+	orig := w.rect()
+	reqLeft, reqTop, reqRight, reqBottom := false, false, false, false
+	newLeft, newTop := orig.left, orig.top
+	newRight, newBottom := orig.right-1, orig.bottom-1
+	for _, p := range points {
+		x, y := p[0], p[1]
+		switch {
+		case x < orig.left && x >= orig.left-maxAbsorbExtend:
+			if !reqLeft || x < newLeft {
+				newLeft, reqLeft = x, true
+			}
+		case x >= orig.right && x < orig.right+maxAbsorbExtend:
+			if !reqRight || x > newRight {
+				newRight, reqRight = x, true
+			}
+		}
+		switch {
+		case y < orig.top && y >= orig.top-maxAbsorbExtend:
+			if !reqTop || y < newTop {
+				newTop, reqTop = y, true
+			}
+		case y >= orig.bottom && y < orig.bottom+maxAbsorbExtend:
+			if !reqBottom || y > newBottom {
+				newBottom, reqBottom = y, true
+			}
+		}
+	}
+	grew := false
+	if reqLeft || reqTop {
+		nx, ny := w.wx0, w.wy0
+		if reqLeft {
+			nx = newLeft
+		}
+		if reqTop {
+			ny = newTop
+		}
+		if w.growRectTo(nx, ny) {
+			grew = true
+		}
+	}
+	if reqRight || reqBottom {
+		nx, ny := w.wx0+w.ww-1, w.wy0+w.wh-1
+		if reqRight {
+			nx = newRight
+		}
+		if reqBottom {
+			ny = newBottom
+		}
+		if w.growRectTo(nx, ny) {
+			grew = true
+		}
+	}
+	return grew
+}
+
+// resolveReplaySpawn validates the persisted spawn against the clamped
+// record bounds and live walkability after edits; invalid/water spawns
+// fall back to the main-region centroid (with a carved fallback when the
+// world is all water).
+func (s *Server) resolveReplaySpawn(w *worldState, spec *WorldSpec) {
+	useSpec := spec != nil && (spec.SpawnX != 0 || spec.SpawnY != 0)
+	if useSpec {
+		inRecord := spec.SpawnX >= 0 && spec.SpawnY >= 0 &&
+			spec.SpawnX < spec.WW && spec.SpawnY < spec.WH
+		if inRecord && w.inRect(spec.SpawnX, spec.SpawnY) && w.walkableAt(spec.SpawnX, spec.SpawnY) {
+			w.spawnX, w.spawnY = spec.SpawnX, spec.SpawnY
+			return
+		}
+	} else if w.inRect(w.spawnX, w.spawnY) && w.walkableAt(w.spawnX, w.spawnY) {
+		return // generated spawn survived terrain edits
+	}
+
+	sx, sy := w.pickSpawnAbs()
+	if !w.walkableAt(sx, sy) {
+		if !w.setTileAbsolute(sx, sy, tileField) {
+			sx, sy = w.wx0, w.wy0
+			_ = w.setTileAbsolute(sx, sy, tileField)
+		}
+	}
+	w.spawnX, w.spawnY = sx, sy
+	badX, badY := 0, 0
+	if spec != nil {
+		badX, badY = spec.SpawnX, spec.SpawnY
+	}
+	slog.Warn("persisted spawn outside bounds or not walkable — using the region centroid",
+		"spawn", fmt.Sprintf("%d,%d", badX, badY),
+		"used", fmt.Sprintf("%d,%d", sx, sy))
+}
+
+// reapplyAuthored re-stamps authored terrain edits then village gates on
+// the live tiles (edits first, gates on top so intrinsic doors survive).
+// Used by growth in both memory and persisted modes. Assumes the caller
+// holds playersMu or is in boot replay.
+func (s *Server) reapplyAuthored(w *worldState) {
+	if s == nil || w == nil {
+		return
+	}
+	for _, o := range s.objects {
+		if o.Kind == storage.ObjectEdit {
+			_ = s.applyTerrainEditRow(w, o)
+		}
+	}
+	for _, o := range s.objects {
+		if o.Kind == storage.ObjectVillage {
+			w.stampGateTile(o.HomeX, o.HomeY)
+		}
+	}
+	for _, o := range s.townRows {
+		if o.Kind == storage.ObjectVillage {
+			w.stampGateTile(o.HomeX, o.HomeY)
+		}
+	}
+}
+
+// decodeTerrainDeltas safely parses and validates one authored edit
+// row's tile deltas (shared validation rejects controls/oversize lists).
+func decodeTerrainDeltas(raw json.RawMessage) ([]terrainDelta, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > maxReplayObjectJSONBytes {
+		return nil, fmt.Errorf("tiles exceed %d bytes", maxReplayObjectJSONBytes)
+	}
+	var deltas []terrainDelta
+	if err := json.Unmarshal(raw, &deltas); err != nil {
+		return nil, err
+	}
+	if len(deltas) == 0 {
+		return nil, nil
+	}
+	if err := validateTerrainTiles(raw); err != nil {
+		return nil, err
+	}
+	return deltas, nil
+}
+
+// applyTerrainEditRow applies one edit row's deltas at their absolute
+// coordinates (negative coords included). Malformed rows are logged and
+// skipped; the caller owns version bumps. Reports whether any tile
+// actually changed.
+func (s *Server) applyTerrainEditRow(w *worldState, o storage.WorldObject) bool {
+	if w == nil {
+		return false
+	}
+	deltas, err := decodeTerrainDeltas(o.Tiles)
+	if err != nil {
+		slog.Warn("skipping malformed terrain edit row",
+			"id", o.ID, "name", o.Name, "err", err)
+		return false
+	}
+	return applyTerrainDeltas(w, deltas)
+}
+
+// applyTerrainDeltas writes decoded edit deltas into the grid, bounds
+// checking each absolute coordinate against the current served rect.
+func applyTerrainDeltas(w *worldState, deltas []terrainDelta) bool {
+	changed := false
+	for _, d := range deltas {
+		glyph := []rune(d.G)
+		if len(glyph) == 0 {
+			continue
+		}
+		lx, ly := d.X-w.wx0, d.Y-w.wy0
+		if ly < 0 || ly >= len(w.tiles) {
+			continue
+		}
+		row := []rune(w.tiles[ly])
+		if lx < 0 || lx >= len(row) || row[lx] == glyph[0] {
+			continue
+		}
+		row[lx] = glyph[0]
+		w.tiles[ly] = string(row)
+		changed = true
+	}
+	return changed
 }
 
 // project lands an object's anchor tile on the live terrain: when the
-// authored anchor is water (or outside the served rect), spiral-probe
-// a walkable tile around it.
+// authored anchor is water (or outside the served rect), probe a nearby
+// walkable tile around it before falling back to the main region. This
+// keeps negative-authored anchors near their absolute home instead of
+// relocating them to spawn.
 func project(w *worldState, o storage.WorldObject) (int, int) {
+	if w == nil {
+		return o.HomeX, o.HomeY
+	}
 	x, y := o.HomeX, o.HomeY
-	if x >= 0 && y >= 0 && w.walkableAt(x, y) {
+	if w.walkableAt(x, y) {
 		return x, y
 	}
-	return w.pickRegionSpot(w.spawnX, w.spawnY, 3)
+	if px, py, ok := nearestWalkableInRect(w, x, y); ok {
+		return px, py
+	}
+	if len(w.region) > 0 {
+		return w.pickRegionSpot(w.spawnX, w.spawnY, 3)
+	}
+	if w.walkableAt(w.spawnX, w.spawnY) {
+		return w.spawnX, w.spawnY
+	}
+	if w.setTileAbsolute(w.spawnX, w.spawnY, tileField) {
+		return w.spawnX, w.spawnY
+	}
+	if w.setTileAbsolute(w.wx0, w.wy0, tileField) {
+		return w.wx0, w.wy0
+	}
+	return w.spawnX, w.spawnY
+}
+
+// nearestWalkableInRect spiral-probes rings around an in-rect anchor for
+// the closest walkable tile (deterministic Chebyshev order). Out-of-rect
+// anchors return false without scanning.
+func nearestWalkableInRect(w *worldState, ax, ay int) (int, int, bool) {
+	if !w.inRect(ax, ay) {
+		return 0, 0, false
+	}
+	for r := 0; r <= projectProbeRadius; r++ {
+		for dy := -r; dy <= r; dy++ {
+			for dx := -r; dx <= r; dx++ {
+				if abs(dx) != r && abs(dy) != r {
+					continue
+				}
+				x, y := ax+dx, ay+dy
+				if !w.inRect(x, y) || !w.walkableAt(x, y) {
+					continue
+				}
+				return x, y, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 // applyTerrainEdit writes one authored terrain tweak (kind=edit rows
 // carry glyph patches like [{"x":y,"y":n,"g":"T"}]) into the grid,
 // origin-aware because the infinite plane may be serving a rect that
-// doesn't start at 0,0. Deltas far outside the rect are skipped.
+// doesn't start at 0,0. Negative/near-outside deltas grow the bounded
+// rect first (preserving authored negative coordinates); far deltas are
+// skipped safely.
 func (s *Server) applyTerrainEdit(o storage.WorldObject) {
-	var deltas []struct {
-		X int    `json:"x"`
-		Y int    `json:"y"`
-		G string `json:"g"`
-	}
-	if len(o.Tiles) == 0 || json.Unmarshal(o.Tiles, &deltas) != nil {
-		return // malformed edit: skip it, keep the world loadable
+	if s == nil || s.state == nil {
+		return
 	}
 	w := s.state
-	for _, d := range deltas {
-		if d.Y < 0 || d.X < 0 {
-			continue
-		}
-		lx, ly := d.X-w.wx0, d.Y-w.wy0
-		if ly < 0 || ly >= len(w.tiles) || lx < 0 || lx >= len([]rune(w.tiles[ly])) {
-			continue
-		}
-		glyph := []rune(d.G)
-		if len(glyph) == 0 {
-			continue
-		}
-		row := []rune(w.tiles[ly])
-		row[lx] = glyph[0]
-		w.tiles[ly] = string(row)
+	deltas, err := decodeTerrainDeltas(o.Tiles)
+	if err != nil {
+		slog.Warn("skipping malformed terrain edit row",
+			"id", o.ID, "name", o.Name, "err", err)
+		return
 	}
-	w.changed()
+	points := make([][2]int, 0, len(deltas))
+	for _, d := range deltas {
+		points = append(points, [2]int{d.X, d.Y})
+	}
+	grew := s.expandWorldBounds(w, points)
+	if grew {
+		// Re-stamp existing authored content over the newly generated bands.
+		s.reapplyAuthored(w)
+		w.recomputeRegion(w.spawnX, w.spawnY)
+	}
+	changed := applyTerrainDeltas(w, deltas)
+	if changed || grew {
+		w.changed()
+	}
 }
 
 // groupStats pulls count/level out of an enemy_group payload ("data"
