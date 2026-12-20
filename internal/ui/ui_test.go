@@ -1275,3 +1275,272 @@ func TestRenderSanitizesDynamicText(t *testing.T) {
 		}
 	}
 }
+
+// --- WP-08 async login, pending state, limits and backoff --------------------
+
+func TestLoginSubmitIsAsyncPendingAndSucceeds(t *testing.T) {
+	accts := auth.NewAccounts(nil)
+	_, password, err := accts.CreateNamed("Bryn")
+	if err != nil {
+		t.Fatalf("CreateNamed Bryn: %v", err)
+	}
+
+	id := auth.Identity{
+		Fingerprint: "SHA256:login-async-fp",
+		User:        auth.User{ID: "guest", Name: "guest"},
+	}
+	l := newLoginScreen(accts, id)
+	m, _ := l.Update(keyMsg("Bryn"))
+	l = m.(loginScreen)
+	m, _ = l.Update(tea.KeyMsg{Type: tea.KeyTab})
+	l = m.(loginScreen)
+	if l.focusIx != 1 {
+		t.Fatalf("tab should focus password, focusIx=%d", l.focusIx)
+	}
+	m, _ = l.Update(keyMsg(password))
+	l = m.(loginScreen)
+	if l.nameIn.Value() != "Bryn" || l.passIn.Value() != password {
+		t.Fatalf("inputs not populated: name=%q pass=%q", l.nameIn.Value(), l.passIn.Value())
+	}
+
+	// Submit must return immediately with a command + pending state; it must
+	// not run the Argon2 verify inside Update.
+	m, login := l.Update(keyMsg("enter"))
+	l = m.(loginScreen)
+	if !l.pending {
+		t.Fatal("submit should enter pending state")
+	}
+	if login == nil {
+		t.Fatal("submit must return an async tea.Cmd instead of blocking Update")
+	}
+	if !strings.Contains(l.View(), "checking...") {
+		t.Fatalf("pending view should show checking...: %q", l.View())
+	}
+	if strings.Contains(l.View(), password) {
+		t.Fatal("pending view must never render the plaintext password")
+	}
+	if _, err := accts.LookupByCredential("ssh", id.Fingerprint); err == nil {
+		t.Fatal("Update must not have completed the login (credential attached) synchronously")
+	}
+
+	// Duplicate submit/enter and field edits are ignored while pending.
+	m, dup := l.Update(keyMsg("enter"))
+	l = m.(loginScreen)
+	if dup != nil || !l.pending {
+		t.Fatalf("duplicate submit while pending should be ignored: cmd=%v pending=%v", dup != nil, l.pending)
+	}
+	beforeName := l.nameIn.Value()
+	m, edit := l.Update(keyMsg("x"))
+	l = m.(loginScreen)
+	if edit != nil || !l.pending || l.nameIn.Value() != beforeName {
+		t.Fatalf("edits while pending should be ignored: cmd=%v pending=%v name=%q", edit != nil, l.pending, l.nameIn.Value())
+	}
+	m, esc := l.Update(keyMsg("esc"))
+	l = m.(loginScreen)
+	if esc != nil || !l.pending {
+		t.Fatalf("esc while pending should be ignored: cmd=%v pending=%v", esc != nil, l.pending)
+	}
+
+	// Running the returned command yields the typed result message.
+	resMsg := login()
+	res, ok := resMsg.(loginResultMsg)
+	if !ok {
+		t.Fatalf("login cmd should return typed loginResultMsg, got %T", resMsg)
+	}
+	if res.err != nil {
+		t.Fatalf("login failed: %v", res.err)
+	}
+	m, swapCmd := l.Update(res)
+	l = m.(loginScreen)
+	if l.pending {
+		t.Fatal("success result should clear pending")
+	}
+	if swapCmd == nil {
+		t.Fatal("success result should emit identity swap")
+	}
+	swap, ok := swapCmd().(identitySwapMsg)
+	if !ok {
+		t.Fatalf("success should emit identitySwapMsg, got %T", swapCmd())
+	}
+	if swap.next != ScreenGame || swap.id.User.Name != "Bryn" || swap.id.Fingerprint != id.Fingerprint {
+		t.Fatalf("identity swap wrong: next=%v id=%+v", swap.next, swap.id)
+	}
+	// Existing account-level key attach semantics stay intact.
+	attached, err := accts.LookupByCredential("ssh", id.Fingerprint)
+	if err != nil || attached.Name != "Bryn" {
+		t.Fatalf("login should attach session key to account: %+v err=%v", attached, err)
+	}
+}
+
+func TestLoginFailureShowsGenericErrorAndClearsOnEdit(t *testing.T) {
+	accts := auth.NewAccounts(nil)
+	if _, _, err := accts.CreateNamed("Thor"); err != nil {
+		t.Fatalf("CreateNamed: %v", err)
+	}
+	l := newLoginScreen(accts, testIdentity())
+	m, _ := l.Update(keyMsg("Thor"))
+	l = m.(loginScreen)
+	m, _ = l.Update(tea.KeyMsg{Type: tea.KeyTab})
+	l = m.(loginScreen)
+	m, _ = l.Update(keyMsg("not-the-password"))
+	l = m.(loginScreen)
+	m, cmd := l.Update(keyMsg("enter"))
+	l = m.(loginScreen)
+	if cmd == nil || !l.pending {
+		t.Fatalf("submit should be pending with cmd: cmd=%v pending=%v", cmd != nil, l.pending)
+	}
+	res, ok := cmd().(loginResultMsg)
+	if !ok || res.err == nil {
+		t.Fatalf("wrong password should return loginResultMsg error, got %#v", res)
+	}
+	m, next := l.Update(res)
+	l = m.(loginScreen)
+	if next != nil || l.pending {
+		t.Fatalf("failure must not transition and must clear pending: next=%v pending=%v", next != nil, l.pending)
+	}
+	if !strings.Contains(l.errMsg, "no such account — or the password slipped") {
+		t.Fatalf("generic login error missing: %q", l.errMsg)
+	}
+	if l.throttle.failures != 1 || l.throttle.remainingWait() != 0 {
+		t.Fatalf("first failure should count once without delay: failures=%d wait=%v",
+			l.throttle.failures, l.throttle.remainingWait())
+	}
+	// Editing clears the stale error.
+	m, _ = l.Update(keyMsg("x"))
+	l = m.(loginScreen)
+	if l.errMsg != "" {
+		t.Fatalf("typing should clear login error, got %q", l.errMsg)
+	}
+}
+
+func TestLoginErrorClearedOnFocusChange(t *testing.T) {
+	l := newLoginScreen(auth.NewAccounts(nil), testIdentity())
+	m, _ := l.Update(keyMsg("enter")) // empty fields → validation error
+	l = m.(loginScreen)
+	if l.errMsg == "" || l.focusIx != 0 {
+		t.Fatalf("empty submit should set name error and focus name: err=%q focus=%d", l.errMsg, l.focusIx)
+	}
+	m, _ = l.Update(tea.KeyMsg{Type: tea.KeyTab})
+	l = m.(loginScreen)
+	if l.errMsg != "" || l.focusIx != 1 {
+		t.Fatalf("tab focus change should clear error: err=%q focus=%d", l.errMsg, l.focusIx)
+	}
+	m, _ = l.Update(keyMsg("enter")) // name still empty
+	l = m.(loginScreen)
+	if l.errMsg == "" {
+		t.Fatal("validation error expected when name is empty")
+	}
+	m, _ = l.Update(keyMsg("T"))
+	l = m.(loginScreen)
+	if l.errMsg != "" || l.nameIn.Value() != "T" {
+		t.Fatalf("edit should clear error and append input: err=%q name=%q", l.errMsg, l.nameIn.Value())
+	}
+}
+
+func TestLoginInputCharLimits(t *testing.T) {
+	l := newLoginScreen(auth.NewAccounts(nil), testIdentity())
+	if l.nameIn.CharLimit != 32 {
+		t.Fatalf("name CharLimit = %d, want 32", l.nameIn.CharLimit)
+	}
+	if l.passIn.CharLimit != 128 {
+		t.Fatalf("password CharLimit = %d, want 128", l.passIn.CharLimit)
+	}
+
+	m, _ := l.Update(keyMsg(strings.Repeat("a", 200)))
+	l = m.(loginScreen)
+	if got := len([]rune(l.nameIn.Value())); got != loginMaxNameLen {
+		t.Fatalf("name should truncate to %d chars, got %d", loginMaxNameLen, got)
+	}
+	m, _ = l.Update(tea.KeyMsg{Type: tea.KeyTab})
+	l = m.(loginScreen)
+	m, _ = l.Update(keyMsg(strings.Repeat("b", 300)))
+	l = m.(loginScreen)
+	if got := len([]rune(l.passIn.Value())); got != loginMaxPasswordLen {
+		t.Fatalf("password should truncate to %d chars, got %d", loginMaxPasswordLen, got)
+	}
+}
+
+func TestLoginBackoffIncrementsCapsAndResetsOnSuccess(t *testing.T) {
+	accts := auth.NewAccounts(nil)
+	l := newLoginScreen(accts, testIdentity())
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	l.throttle.now = func() time.Time { return now }
+	l.nameIn.SetValue("Thor")
+	l.passIn.SetValue("catnap123456")
+
+	failOnce := func() {
+		t.Helper()
+		m, cmd := l.Update(keyMsg("enter"))
+		l = m.(loginScreen)
+		if cmd == nil || !l.pending {
+			t.Fatalf("retry should be allowed to start: cmd=%v pending=%v err=%q", cmd != nil, l.pending, l.errMsg)
+		}
+		m, next := l.Update(loginResultMsg{err: fmt.Errorf("auth: wrong password")})
+		l = m.(loginScreen)
+		if next != nil {
+			t.Fatal("failed login must not transition")
+		}
+		if l.pending {
+			t.Fatal("failed login must clear pending")
+		}
+	}
+
+	for i := 1; i < loginBackoffThreshold; i++ {
+		failOnce()
+		if rem := l.throttle.remainingWait(); rem != 0 {
+			t.Fatalf("failure %d below threshold should not delay, got %v", i, rem)
+		}
+	}
+
+	// Threshold failure applies the base delay (30s) and blocks submit.
+	failOnce()
+	if got := l.throttle.remainingWait(); got != loginBackoffBaseDelay {
+		t.Fatalf("failure %d delay = %v, want %v", loginBackoffThreshold, got, loginBackoffBaseDelay)
+	}
+	if !strings.Contains(l.errMsg, "try again in 30s") {
+		t.Fatalf("threshold failure should report wait: %q", l.errMsg)
+	}
+	m, blocked := l.Update(keyMsg("enter"))
+	l = m.(loginScreen)
+	if blocked != nil || l.pending {
+		t.Fatalf("submit while blocked should be ignored: cmd=%v pending=%v", blocked != nil, l.pending)
+	}
+	if !strings.Contains(l.errMsg, "too many attempts") || !strings.Contains(l.errMsg, "30s") {
+		t.Fatalf("blocked submit should explain backoff: %q", l.errMsg)
+	}
+
+	// Successive failures double the wait up to the max cap.
+	wants := []time.Duration{60 * time.Second, 120 * time.Second, 240 * time.Second, loginBackoffMaxDelay, loginBackoffMaxDelay}
+	for _, want := range wants {
+		now = now.Add(l.throttle.remainingWait())
+		if rem := l.throttle.remainingWait(); rem != 0 {
+			t.Fatalf("wait should expire at fake clock boundary: %v", rem)
+		}
+		failOnce()
+		if got := l.throttle.remainingWait(); got != want {
+			t.Fatalf("subsequent backoff delay = %v, want %v (failures=%d)", got, want, l.throttle.failures)
+		}
+	}
+
+	// After the final wait, a successful result resets failure state.
+	now = now.Add(l.throttle.remainingWait())
+	m, cmd := l.Update(keyMsg("enter"))
+	l = m.(loginScreen)
+	if cmd == nil || !l.pending {
+		t.Fatalf("submit should be allowed after cap wait: cmd=%v pending=%v", cmd != nil, l.pending)
+	}
+	id := testIdentity()
+	id.User = auth.User{ID: "Thor", Name: "Thor"}
+	m, swapCmd := l.Update(loginResultMsg{id: id})
+	l = m.(loginScreen)
+	if swapCmd == nil {
+		t.Fatal("success should emit identity swap")
+	}
+	if swap, ok := swapCmd().(identitySwapMsg); !ok || swap.next != ScreenGame || swap.id.User.Name != "Thor" {
+		t.Fatalf("success transition wrong: %#v", swapCmd())
+	}
+	if l.throttle.failures != 0 || l.throttle.remainingWait() != 0 || l.errMsg != "" {
+		t.Fatalf("success should reset backoff/error: failures=%d wait=%v err=%q",
+			l.throttle.failures, l.throttle.remainingWait(), l.errMsg)
+	}
+}

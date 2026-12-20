@@ -111,3 +111,195 @@ func TestOverlayPreservesAnsiInBackground(t *testing.T) {
 }
 
 func bgLinesOf(s string) int { return len(strings.Split(s, "\n")) }
+
+// --- WP-08 layout width / overlay clamping -----------------------------------
+
+func assertEveryLineWidth(t *testing.T, out string, want int) {
+	t.Helper()
+	for i, line := range strings.Split(out, "\n") {
+		if got := ansi.StringWidth(line); got != want {
+			t.Fatalf("line %d width=%d want %d: %q", i, got, want, line)
+		}
+	}
+}
+
+func assertNoLineWiderThan(t *testing.T, out string, limit int) {
+	t.Helper()
+	for i, line := range strings.Split(out, "\n") {
+		if got := ansi.StringWidth(line); got > limit {
+			t.Fatalf("line %d width=%d exceeds limit %d: %q", i, got, limit, line)
+		}
+	}
+}
+
+func TestPanelWidthWrapsAndPadsContent(t *testing.T) {
+	p := Panel{Title: "stats", Content: "abcdefghijklmnopqrstuvwxyz", Width: 10}
+	out := p.Render()
+	// inner width 10 + left/right border (2) + horizontal padding (6)
+	wantW := 10 + 2 + 6
+	assertEveryLineWidth(t, out, wantW)
+	for _, frag := range []string{"stats", "abcdefghij", "klmnopqrst", "uvwxyz"} {
+		if !strings.Contains(out, frag) {
+			t.Fatalf("panel output missing %q: %q", frag, out)
+		}
+	}
+	if !strings.Contains(out, "stats     ") {
+		t.Fatalf("title line should be padded to inner width: %q", out)
+	}
+	if !strings.Contains(out, "╭") || !strings.Contains(out, "╰") {
+		t.Fatalf("panel borders missing: %q", out)
+	}
+}
+
+func TestPanelWidthHandlesMultilineAndEmptyContent(t *testing.T) {
+	p := Panel{Title: "T", Content: "one\n\ntwo\nthree four", Width: 12}
+	out := p.Render()
+	assertEveryLineWidth(t, out, 12+2+6)
+	lines := strings.Split(out, "\n")
+	// border top/bottom + vertical padding top/bottom + title + 4 content lines
+	if len(lines) != 1+1+1+4+1+1 {
+		t.Fatalf("multiline panel line count wrong: got %d: %q", len(lines), out)
+	}
+	for _, frag := range []string{"one", "two", "three four"} {
+		if !strings.Contains(out, frag) {
+			t.Fatalf("multiline panel missing %q: %q", frag, out)
+		}
+	}
+
+	empty := Panel{Content: "", Width: 9}.Render()
+	assertEveryLineWidth(t, empty, 9+2+6)
+	if !strings.Contains(empty, "╭") || !strings.Contains(empty, "╰") {
+		t.Fatalf("empty panel lost borders: %q", empty)
+	}
+}
+
+func TestPanelWidthClampsToMinimum(t *testing.T) {
+	p := Panel{Content: "abcdefghij", Width: 1}
+	out := p.Render()
+	assertEveryLineWidth(t, out, minPanelWidth+2+6)
+	if !strings.Contains(out, "abcdefgh") {
+		t.Fatalf("clamped panel should wrap at minPanelWidth=%d: %q", minPanelWidth, out)
+	}
+	if strings.Count(out, "\n") < 4 {
+		t.Fatalf("content should wrap instead of collapsing to 1 cell: %q", out)
+	}
+}
+
+func TestPanelWidthPreservesANSIAndWideGlyphs(t *testing.T) {
+	colored := "\x1b[31m" + strings.Repeat("町", 5) + "\x1b[0m" // width 10
+	out := Panel{Content: colored, Width: 8}.Render()
+	assertEveryLineWidth(t, out, 8+2+6)
+	if strings.Count(out, "\x1b[31m") != 1 || strings.Count(out, "\x1b[0m") != 1 {
+		t.Fatalf("ANSI color sequences should be preserved once: %q", out)
+	}
+	if !strings.Contains(out, "町町町町") {
+		t.Fatalf("wide glyph content missing: %q", out)
+	}
+}
+
+func TestSanitizeCellTextStripsControlsKeepsSGR(t *testing.T) {
+	in := "\x1b[31mred\x1b[0m\x07\x1b]52;c;Zg==\x07\x1b[2Jok\r\nnext\tx"
+	got := sanitizeCellText(in)
+	want := "\x1b[31mred\x1b[0mok\nnext    x"
+	if got != want {
+		t.Fatalf("sanitizeCellText mismatch:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestOverlayWrapsForegroundWiderThanBackground(t *testing.T) {
+	bg := strings.Join([]string{
+		"..........",
+		"..........",
+		"..........",
+		"..........",
+		"..........",
+	}, "\n")
+	fg := "abcdefghijklmnopqrstuvwxyz" // width 26 > bg width 10
+	out := Overlay(bg, fg)
+	lines := strings.Split(out, "\n")
+	if len(lines) != 5 {
+		t.Fatalf("wrapped fg should fit existing bg height: got %d lines: %q", len(lines), out)
+	}
+	assertEveryLineWidth(t, out, 10)
+	for _, frag := range []string{"abcdefghij", "klmnopqrst", "uvwxyz"} {
+		if !strings.Contains(out, frag) {
+			t.Fatalf("overlay missing wrapped fragment %q: %q", frag, out)
+		}
+	}
+	if lines[1] != "abcdefghij" {
+		t.Fatalf("fg wider than bg should clamp x0 to 0: line=%q", lines[1])
+	}
+}
+
+func TestOverlayWrapsWideANSIWithoutOverflow(t *testing.T) {
+	bg := strings.Join([]string{
+		"............",
+		"............",
+		"............",
+		"............",
+		"............",
+	}, "\n")
+	fg := "\x1b[31m" + strings.Repeat("町", 7) + "\x1b[0m" // width 14 > bg width 12
+	out := Overlay(bg, fg)
+	lines := strings.Split(out, "\n")
+	if len(lines) != 5 {
+		t.Fatalf("wrapped wide fg changed bg height: got %d: %q", len(lines), out)
+	}
+	assertNoLineWiderThan(t, out, 12)
+	if !strings.Contains(out, "町") {
+		t.Fatalf("wide glyph foreground missing: %q", out)
+	}
+	if strings.Count(out, "\x1b[31m") != 1 || strings.Count(out, "\x1b[0m") != 1 {
+		t.Fatalf("ANSI sequences must stay balanced/preserved: %q", out)
+	}
+}
+
+func TestOverlayWideBackgroundStaysAligned(t *testing.T) {
+	row := strings.Repeat("町", 6) // width 12
+	bg := strings.Join([]string{row, row, row}, "\n")
+	out := Overlay(bg, "ab")
+	lines := strings.Split(out, "\n")
+	if len(lines) != 3 {
+		t.Fatalf("overlay changed bg height: got %d", len(lines))
+	}
+	for i, line := range lines {
+		if got := ansi.StringWidth(line); got != 12 {
+			t.Fatalf("wide bg line %d width=%d want 12: %q", i, got, line)
+		}
+	}
+	if !strings.Contains(lines[1], "ab") {
+		t.Fatalf("fg missing from wide bg line: %q", lines[1])
+	}
+}
+
+func TestOverlayStripsControlCharactersInForeground(t *testing.T) {
+	bg := "..........\n..........\n.........."
+	fg := "A\x07B\x1b]52;c;Zg==\x07C\rD\x1b[2J"
+	out := Overlay(bg, fg)
+	assertEveryLineWidth(t, out, 10)
+	if !strings.Contains(out, "ABCD") {
+		t.Fatalf("sanitized fg text missing: %q", out)
+	}
+	for _, bad := range []string{"\x07", "\r", "52;c", "\x1b[2J"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("overlay leaked control sequence %q: %q", bad, out)
+		}
+	}
+}
+
+func TestOverlayTallWiderForegroundStaysWithinWidth(t *testing.T) {
+	bg := "..........\n.........."
+	fg := strings.Join([]string{
+		"123456789012345",
+		"123456789012345",
+		"123456789012345",
+		"123456789012345",
+		"123456789012345",
+	}, "\n")
+	out := Overlay(bg, fg)
+	lines := strings.Split(out, "\n")
+	if len(lines) != 10 {
+		t.Fatalf("tall fg wrapping height wrong: got %d lines", len(lines))
+	}
+	assertNoLineWiderThan(t, out, 10)
+}
