@@ -53,13 +53,14 @@ type landingOption struct {
 	id    ScreenID
 }
 
-// isGuestIdentity is a temporary local stand-in for auth.Identity.IsGuest
-// (WP-10 adds the explicit flag). It must not treat a keyed account that
-// happens to be named "guest" as the anonymous guest session: a guest has
-// no SSH fingerprint and none of the account lifecycle flags.
-// Follow-up for WP-10: replace this with id.IsGuest() and delete the
-// name/fingerprint heuristic.
+// isGuestIdentity reads the explicit auth.Identity.IsGuest flag. The
+// legacy shape (empty fingerprint, no lifecycle flags, name "guest") is
+// still accepted for synthetic identities constructed directly by tests;
+// real keyed accounts always carry a fingerprint and are never guests.
 func isGuestIdentity(id auth.Identity) bool {
+	if id.IsGuest {
+		return true
+	}
 	if id.Fingerprint != "" || id.Verified || id.AccountFresh || id.NewPassword != "" {
 		return false
 	}
@@ -139,7 +140,7 @@ func (l Landing) View() string {
 	b.WriteString("\n\n")
 
 	fmt.Fprintf(&b, "connected as %s\n", game.SanitizeText(l.id.User.Name))
-	if l.id.Fingerprint == "" {
+	if isGuestIdentity(l.id) || l.id.Fingerprint == "" {
 		b.WriteString("(anonymous — no SSH key presented)\n")
 	}
 	if l.notice != "" {

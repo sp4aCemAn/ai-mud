@@ -30,10 +30,10 @@ type authScreen struct {
 func newAuthScreen(id auth.Identity) authScreen {
 	s := authScreen{
 		id:      id,
-		isNew:   id.Fingerprint != "" && id.User.Name == "guest",
+		isNew:   id.AccountFresh && !id.IsGuest,
 		spinner: spinner.New(spinner.WithSpinner(spinner.Meter)),
 	}
-	if id.Fingerprint == "" {
+	if id.IsGuest || id.Fingerprint == "" {
 		s.steps = []string{
 			"no key presented — anonymous connection",
 			"assigning guest account",

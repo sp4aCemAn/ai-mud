@@ -1068,8 +1068,8 @@ func TestVerifySharedAccountsPersistRenameSetPasswordAck(t *testing.T) {
 		t.Fatal("renaming is not an ack; account stays unverified")
 	}
 
-	// set password persists + acks
-	r = drive(t, r, "v", "p", "c", "a", "t", "n", "a", "p", "1", "2", "3", "enter")
+	// set password persists + acks (12+ chars per auth password policy)
+	r = drive(t, r, "v", "p", "c", "a", "t", "n", "a", "p", "1", "2", "3", "4", "5", "6", "enter")
 	gs = activeScreen(r.(Router)).(GameScreen)
 	if !gs.id.Verified || gs.unverified {
 		t.Fatalf("set password should verify identity: %+v", gs.id)
@@ -1077,7 +1077,7 @@ func TestVerifySharedAccountsPersistRenameSetPasswordAck(t *testing.T) {
 	if verified, _ := accts.Verified("Bryn"); !verified {
 		t.Fatal("SetPassword must persist PasswordAcked in shared Accounts")
 	}
-	if _, err := accts.Login("Bryn", "catnap123", "ssh", ""); err != nil {
+	if _, err := accts.Login("Bryn", "catnap123456", "ssh", ""); err != nil {
 		t.Fatalf("new password should log in against shared Accounts: %v", err)
 	}
 
