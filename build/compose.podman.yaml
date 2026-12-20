@@ -1,8 +1,8 @@
 # Podman compatibility override — layer it on the base compose:
 #
 #   podman-compose -f compose.yaml -f compose.podman.yaml up -d --build gamemaster
-#   (or: `docker compose -f compose.yaml -f compose.podman.yaml ...` —
-#   this file is additive and harmless under docker for testing the merge)
+#   (or: `docker compose --env-file ../.env -f compose.yaml -f compose.podman.yaml ...`
+#   — this file is additive and harmless under docker for testing the merge)
 #
 # WHY an override (the podman deltas, all contained here):
 #
@@ -22,7 +22,10 @@
 #
 # Everything NOT overridden must stay in the base compose.yaml — this
 # file carries only the podman-specific deltas, so both engines read
-# one canonical stack definition.
+# one canonical stack definition. In particular, ports/loopback binding,
+# credentials interpolation, and the container hardening (read_only,
+# non-root user, cap_drop, no-new-privileges, tmpfs, healthchecks) all
+# come from the base compose.yaml and are intentionally not repeated here.
 services:
   gamemaster:
     environment:
@@ -35,4 +38,3 @@ services:
       # docker where host.docker.internal is already built in)
       - "host.docker.internal:host-gateway"
       - "host.containers.internal:host-gateway"
-    restart: unless-stopped
