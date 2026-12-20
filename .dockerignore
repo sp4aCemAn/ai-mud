@@ -1,0 +1,31 @@
+# Keep secrets, local state, transcripts, tests, and build artifacts out of
+# the Docker build context (build/compose.yaml uses context: .., and
+# build/gamemaster/Dockerfile runs COPY . .).
+.git/
+.gitignore
+.ssh/
+**/.ssh/
+.env*
+opencodechats/
+tests/
+*.key
+*.pem
+bin/
+dist/
+data/
+.DS_Store
+
+# logs / scratch / build caches
+*.log
+debug
+tmp/
+.cache/
+go-build/
+vendor/
+*.test
+*.out
+coverage.*
+*.swp
+*~
+.vscode/
+.idea/
