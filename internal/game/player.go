@@ -465,36 +465,67 @@ func (s *Server) Command(fp string, cmd string, arg int) Result {
 	w := s.state
 	var events []string
 
+	blocked := func() bool {
+		msg := s.stayCommandBlockLocked(p, cmd)
+		if msg == "" {
+			return false
+		}
+		w.setEvent(fp, msg)
+		events = []string{msg}
+		return true
+	}
+
 	switch cmd {
 	case "talk-advance": // slice 3: enter advances the conversation
-		s.advanceTalk(p)
+		if !blocked() {
+			s.advanceTalk(p)
+		}
 	case "talk-close": // esc = walk away from the conversation
-		delete(s.talks, fp)
-		w.setEvent(fp, "you walk away mid-sentence")
-	case "stay-cancel": // esc during the sleep sequence
+		if !blocked() {
+			delete(s.talks, fp)
+			w.setEvent(fp, "you walk away mid-sentence")
+		}
+	case "stay-cancel": // esc during the sleep sequence / standing offer
+		prev := s.lastStayEventLocked(fp)
 		s.cancelStay(p)
+		if cur := s.lastStayEventLocked(fp); cur != "" && cur != prev {
+			events = []string{cur}
+		}
 	case "stay-accept": // enter on the innkeep's standing menu
-		if off := s.stayOffers[fp]; off != nil {
-			delete(s.stayOffers, fp)
-			s.acceptStay(p, off)
+		prev := s.lastStayEventLocked(fp)
+		s.commandAcceptStay(p)
+		if cur := s.lastStayEventLocked(fp); cur != "" && cur != prev {
+			events = []string{cur}
 		}
 	case "stay-decline": // esc on the offer — nothing was ever spent
+		prev := s.lastStayEventLocked(fp)
 		s.declineStay(p)
+		if cur := s.lastStayEventLocked(fp); cur != "" && cur != prev {
+			events = []string{cur}
+		}
 	case "noop":
 		return s.resultLocked(fp, p, w.lastEvents[fp])
 	case "attack", "cast", "flee":
-		events, _ = s.runFight(fp, cmd, w, p)
-	case "buy":
-		events = s.buyFromRef(w, p, arg)
-	case "use":
-		events = useItem(p, arg)
-	case "close":
-		if key, ok := s.storeOf[fp]; ok {
-			if sh := s.stores[key]; sh != nil {
-				w.setEvent(fp, fmt.Sprintf("%s nods at the dark road behind you", sh.Keeper))
-			}
+		if !blocked() {
+			events, _ = s.runFight(fp, cmd, w, p)
 		}
-		delete(s.storeOf, fp)
+	case "buy":
+		if !blocked() {
+			events = s.buyFromRef(w, p, arg)
+		}
+	case "use":
+		if !blocked() {
+			events = useItem(p, arg)
+		}
+	case "close":
+		if !blocked() {
+			if key, ok := s.storeOf[fp]; ok {
+				if sh := s.stores[key]; sh != nil {
+					w.setEvent(fp, fmt.Sprintf("%s nods at the dark road behind you", sh.Keeper))
+				}
+			}
+			delete(s.storeOf, fp)
+		}
 	}
 
 	return s.resultLocked(fp, p, events)

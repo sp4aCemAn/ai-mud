@@ -5,11 +5,26 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
+
+// maxTownNPCs caps one village's authored roster (owner default: <=32).
+// Older/oversized rows are truncated deterministically at read time.
+const maxTownNPCs = 32
+
+// townVersionSeq hands out collision-safe monotonic render versions for
+// every TownState across the process. Versions are ephemeral (render
+// cache invalidation only), never persisted; a monotonic counter avoids
+// the old TW/TH/population arithmetic collisions between distinct towns
+// and never rewinds.
+var townVersionSeq atomic.Uint64
 
 // Towns are nested coordinate spaces: one authored `village` row
 // materializes as a deterministic, fixed-size grid. The row is the
@@ -21,7 +36,11 @@ import (
 // townDims clamps the authored radius into a fixed town rect: never
 // resized, never regenerated — a town is a town.
 func townDims(o storage.WorldObject) (townW, townH int) {
-	tw := o.Radius*2 + 5
+	// Clamp the authored radius BEFORE the arithmetic: persisted/legacy
+	// rows may carry huge or negative values that would otherwise
+	// overflow the fixed town rect.
+	r := clamp(o.Radius, 0, maxReplayObjectRadius)
+	tw := r*2 + 5
 	if tw < 11 {
 		tw = 11
 	}
@@ -29,8 +48,8 @@ func townDims(o storage.WorldObject) (townW, townH int) {
 		tw = 49
 	}
 	th := 7
-	if o.Radius > 4 {
-		th = o.Radius + 3
+	if r > 4 {
+		th = r + 3
 	}
 	if th > 19 {
 		th = 19
@@ -52,6 +71,18 @@ type TownState struct {
 
 	EntryX, EntryY int // inside the door (where you materialize)
 	ExitX, ExitY   int // the doorway tile: stepping back through it exits
+
+	// StayCost is the innkeeper's bed price for this town (from the
+	// authored payload's optional "stay_cost"; default stayCost).
+	StayCost    int
+	stayCostSet bool // authored stay_cost present (explicit 0 = free bed)
+
+	// version is the collision-safe monotonic render version for this
+	// town snapshot; versionSig is the exact state signature last
+	// stamped. Both are guarded by playersMu (built during lock-taking
+	// townOrBuild or single-threaded tests).
+	version    uint64
+	versionSig string
 }
 
 // townWalkable is the town's own walk check (walls + water block).
@@ -85,7 +116,8 @@ func buildTownWith(o storage.WorldObject, reg *ItemRegistry) *TownState {
 	t := &TownState{ID: o.ID,
 		Name: sanitizeFreeText(o.Name, displayNameMaxRunes),
 		TW:   tw, TH: th,
-		Tiles: make([]string, th)}
+		Tiles:    make([]string, th),
+		StayCost: stayCost}
 
 	// base plate: walkable floor, fenced by walls on the rim
 	for y := 0; y < th; y++ {
@@ -113,26 +145,48 @@ func buildTownWith(o storage.WorldObject, reg *ItemRegistry) *TownState {
 		G string `json:"g"`
 	}
 
-	_ = json.Unmarshal(o.Tiles, &deltas)
+	if len(o.Tiles) > 0 {
+		if err := json.Unmarshal(o.Tiles, &deltas); err != nil {
+			slog.Warn("village tiles malformed; using base layout",
+				"id", o.ID, "name", t.Name, "err", err)
+		}
+	}
+	if len(deltas) > maxTerrainEditTiles {
+		slog.Warn("village tile patches over limit; extra ignored",
+			"id", o.ID, "name", t.Name, "patches", len(deltas), "max", maxTerrainEditTiles)
+		deltas = deltas[:maxTerrainEditTiles]
+	}
 	for _, d := range deltas {
 		if d.X < 1 || d.X >= tw-1 || d.Y < 1 || d.Y >= th-1 {
 			continue // interior patches only: the rim stays a fence
 		}
-		g := []rune(d.G)
-		if len(g) == 0 {
+		if !utf8.ValidString(d.G) {
 			continue
+		}
+		g := []rune(d.G)
+		if len(g) == 0 || unicode.IsControl(g[0]) {
+			continue // never paint controls/escapes into the town grid
 		}
 		col := []rune(t.Tiles[d.Y])
 		col[d.X] = g[0]
 		t.Tiles[d.Y] = string(col)
 	}
 
+	// guarantee the doors before the roster is placed so an authored
+	// water patch can never turn the doorway into an NPC/wall conflict
+	forceTownLand(t, t.EntryX, t.EntryY)
+	forceTownLand(t, t.EntryX+1, t.EntryY)
+	forceTownLand(t, t.ExitX+1, t.ExitY)
+	forceTownLand(t, t.ExitX+2, t.ExitY)
+
 	// NPC roster from the payload:
 	// {"npcs":[{"type":"innkeep","name":"...","x":n,"y":n,
 	//           "convo":[{"text":"...","quest":{...}}]}]}
+	// stay_cost is an optional authored inn price (default stayCost).
 	var payload struct {
-		Items []ItemSpec `json:"items"`
-		NPCs  []struct {
+		Items    []ItemSpec `json:"items"`
+		StayCost *int       `json:"stay_cost"`
+		NPCs     []struct {
 			Type  string     `json:"type"`
 			Name  string     `json:"name"`
 			X     int        `json:"x"`
@@ -141,7 +195,25 @@ func buildTownWith(o storage.WorldObject, reg *ItemRegistry) *TownState {
 			Convo []TalkLine `json:"convo"`
 		} `json:"npcs"`
 	}
-	_ = json.Unmarshal(o.Payload, &payload)
+	if len(o.Payload) > 0 {
+		if err := json.Unmarshal(o.Payload, &payload); err != nil {
+			slog.Warn("village payload malformed; using safe defaults",
+				"id", o.ID, "name", t.Name, "err", err)
+		}
+	}
+	if payload.StayCost != nil {
+		t.stayCostSet = true
+		cost := *payload.StayCost
+		if cost < 0 {
+			slog.Warn("village stay_cost negative; using default",
+				"id", o.ID, "name", t.Name, "cost", cost)
+			cost = stayCost
+		}
+		if cost > maxStayCost {
+			cost = maxStayCost
+		}
+		t.StayCost = cost
+	}
 
 	// town-local goods (slice 5 / WP-14): data.items registers into this
 	// Server's registry; the namespace rule + collision checks make ids
@@ -149,18 +221,41 @@ func buildTownWith(o storage.WorldObject, reg *ItemRegistry) *TownState {
 	reg.replaceTownItems(t.Name, payload.Items)
 
 	t.NPCConvo = make(map[string][]TalkLine)
+	seenNames := make(map[string]bool, len(payload.NPCs))
 	for _, npc := range payload.NPCs {
+		if len(t.Dots) >= maxTownNPCs {
+			slog.Warn("town roster capped; extra npcs ignored",
+				"id", o.ID, "name", t.Name, "cap", maxTownNPCs)
+			break
+		}
 		// defense-in-depth for authored/persisted rows: tool-write
 		// validation rejects unsafe names, older rows sanitize here.
 		name := sanitizeFreeText(npc.Name, displayNameMaxRunes)
-		if name == "" {
-			name = sanitizeFreeText(npc.Type, displayNameMaxRunes)
-		}
 		role := sanitizeFreeText(npc.Type, displayNameMaxRunes)
-		x, y := npc.X, npc.Y
-		if !townWalkable(t, x, y) {
-			x, y = townFreeSpot(t, npc.X, npc.Y)
+		if name == "" {
+			name = role
 		}
+		if name == "" {
+			name = "villager"
+		}
+		// One roster entry per name: duplicate authored names must never
+		// silently share one NPCConvo/narrKey namespace.
+		if seenNames[name] {
+			slog.Warn("duplicate town npc name skipped",
+				"id", o.ID, "town", t.Name, "npc", name)
+			continue
+		}
+		x, y := npc.X, npc.Y
+		if !townCanHostNPC(t, x, y) {
+			fx, fy, ok := townFreeSpotOK(t, npc.X, npc.Y)
+			if !ok {
+				slog.Warn("town has no free tile for npc; skipped",
+					"id", o.ID, "town", t.Name, "npc", name)
+				continue
+			}
+			x, y = fx, fy
+		}
+		seenNames[name] = true
 		dot := Dot{X: x, Y: y, Kind: "npc_town",
 			Role: role, Name: name, Count: 1}
 		// unknown authored refs never land (a GM typo must never
@@ -178,46 +273,96 @@ func buildTownWith(o storage.WorldObject, reg *ItemRegistry) *TownState {
 		}
 	}
 
-	// guarantee the doors: entry + the tiles east of the exit stay land
-	forceTownLand(t, t.EntryX, t.EntryY)
-	forceTownLand(t, t.EntryX+1, t.EntryY)
-	forceTownLand(t, t.ExitX+1, t.ExitY)
-	forceTownLand(t, t.ExitX+2, t.ExitY)
+	// initial collision-safe render version + exact state signature
+	t.version = nextTownVersion()
+	t.versionSig = townStateSignature(t, nil)
 
 	slog.Info("town built", "id", t.ID, "name", t.Name,
 		"size", fmt.Sprintf("%dx%d", t.TW, t.TH), "npcs", len(t.Dots))
 	return t
 }
 
-// townFreeSpot probes a spiral around an anchor for a walkable, dot-free tile.
+// nextTownVersion hands out the next process-wide monotonic town version.
+func nextTownVersion() uint64 {
+	return townVersionSeq.Add(1)
+}
+
+// isTownDoorTile reports whether (x,y) is the exit doorway or the
+// materialization tile: no roster NPC may occupy traffic tiles.
+func isTownDoorTile(t *TownState, x, y int) bool {
+	if t == nil {
+		return false
+	}
+	if y == t.ExitY && (x == t.ExitX || x == t.EntryX) {
+		return true
+	}
+	return y == t.EntryY && x == t.EntryX
+}
+
+// townCanHostNPC reports whether (x,y) is an in-bounds, walkable,
+// non-door, dot-free tile suitable for a roster NPC.
+func townCanHostNPC(t *TownState, x, y int) bool {
+	if t == nil || !townWalkable(t, x, y) || isTownDoorTile(t, x, y) {
+		return false
+	}
+	for _, d := range t.Dots {
+		if d.X == x && d.Y == y {
+			return false
+		}
+	}
+	return true
+}
+
+// townFreeSpot probes a spiral around an anchor for a walkable, dot-free,
+// non-door tile; falls back to a deterministic full-grid scan. Returns
+// (-1,-1) when the entire grid is genuinely full.
 func townFreeSpot(t *TownState, sx, sy int) (int, int) {
-	for r := 0; r < t.TW+t.TH; r++ {
+	x, y, ok := townFreeSpotOK(t, sx, sy)
+	if !ok {
+		return -1, -1
+	}
+	return x, y
+}
+
+func townFreeSpotOK(t *TownState, sx, sy int) (int, int, bool) {
+	if t == nil || t.TW <= 0 || t.TH <= 0 {
+		return 0, 0, false
+	}
+	// Clamp the probe anchor into the grid so huge/negative authored
+	// coords cannot scan off-grid or overflow the spiral offsets.
+	if sx < 0 {
+		sx = 0
+	} else if sx >= t.TW {
+		sx = t.TW - 1
+	}
+	if sy < 0 {
+		sy = 0
+	} else if sy >= t.TH {
+		sy = t.TH - 1
+	}
+	for r := 0; r <= t.TW+t.TH; r++ {
 		for dy := -r; dy <= r; dy++ {
 			for dx := -r; dx <= r; dx++ {
 				if dx != r && dx != -r && dy != r && dy != -r {
 					continue // spiral rim only
 				}
 				x, y := sx+dx, sy+dy
-				// keep off the doorway (it's traffic, not furniture)
-				if (x == t.ExitX || x == t.ExitX+1) && y == t.ExitY {
-					continue
-				}
-				if townWalkable(t, x, y) {
-					occupied := false
-					for _, d := range t.Dots {
-						if d.X == x && d.Y == y {
-							occupied = true
-							break
-						}
-					}
-					if !occupied {
-						return x, y
-					}
+				if townCanHostNPC(t, x, y) {
+					return x, y, true
 				}
 			}
 		}
 	}
-	return t.EntryX + 2, t.EntryY // degenerate: next to the door
+	// Deterministic full-grid fallback (covers anchors separated from
+	// the only remaining free tile by a ring of walls/water/dots).
+	for y := 0; y < t.TH; y++ {
+		for x := 0; x < t.TW; x++ {
+			if townCanHostNPC(t, x, y) {
+				return x, y, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 // forceTownLand overwrites water with field (the door-ramp guarantee).
@@ -232,10 +377,17 @@ func forceTownLand(t *TownState, x, y int) {
 }
 
 // townOrBuild resolves a loaded TownState, building it lazily from its
-// authored row (the villages registry is seeded at boot replay).
+// authored row (the villages registry is seeded at boot replay). Safe
+// on nil/empty registries.
 func (s *Server) townOrBuild(townID int64) *TownState {
-	if t, ok := s.towns[townID]; ok {
+	if s == nil {
+		return nil
+	}
+	if t, ok := s.towns[townID]; ok && t != nil {
 		return t
+	}
+	if s.townRows == nil {
+		return nil
 	}
 	row, ok := s.townRows[townID]
 	if !ok {
@@ -252,10 +404,14 @@ func (s *Server) townOrBuild(townID int64) *TownState {
 // registerTown seeds (or refreshes) the villages registry with an
 // authored row — used by the boot replay and by the runtime tool
 // surface, so every village row is equally enterable. A refreshed row
-// (tool PATCH) retires its counters too: the store keeper's stale
-// wares never outlive the row (a warm state rebuilds from the fresh
-// row, and the next bump re-opens the fresh counter).
+// (tool PATCH) retires its counters and town-bound player overlays
+// too: the store keeper's stale wares never outlive the row (a warm
+// state rebuilds from the fresh row, and the next bump re-opens the
+// fresh counter).
 func (s *Server) registerTown(row storage.WorldObject) {
+	if s == nil {
+		return
+	}
 	if s.townRows == nil {
 		s.townRows = make(map[int64]storage.WorldObject)
 	}
@@ -270,21 +426,77 @@ func (s *Server) registerTown(row storage.WorldObject) {
 	s.dropTownStores(row.ID)
 }
 
-// dropTownStores retires every counter keyed by one town (the stale
-// lines could otherwise outlive the row's authored wares forever).
+// dropTownStores retires every counter AND player overlay bound to one
+// town: store keys, storeOf browsing refs, talks, stays and offers for
+// players inside that town (or keyed to its id). Assumes playersMu is
+// held (boot replay has no players; runtime paths hold the lock).
 func (s *Server) dropTownStores(townID int64) {
+	if s == nil {
+		return
+	}
 	prefix := fmt.Sprintf("town:%d:", townID)
 	for key := range s.stores {
 		if strings.HasPrefix(key, prefix) {
 			delete(s.stores, key)
 		}
 	}
+	for fp, key := range s.storeOf {
+		if strings.HasPrefix(key, prefix) {
+			delete(s.storeOf, fp)
+		}
+	}
+	belongs := func(fp string, overlayTownID int64) bool {
+		if townID != 0 && overlayTownID == townID {
+			return true
+		}
+		return s.playerInTownLocked(fp, townID)
+	}
+	for fp, talk := range s.talks {
+		tid := int64(0)
+		if talk != nil {
+			tid = talk.townID
+		}
+		if belongs(fp, tid) {
+			delete(s.talks, fp)
+		}
+	}
+	for fp, stay := range s.stays {
+		tid := int64(0)
+		if stay != nil {
+			tid = stay.townID
+		}
+		if belongs(fp, tid) {
+			delete(s.stays, fp)
+		}
+	}
+	for fp, off := range s.stayOffers {
+		tid := int64(0)
+		if off != nil {
+			tid = off.townID
+		}
+		if belongs(fp, tid) {
+			delete(s.stayOffers, fp)
+		}
+	}
+}
+
+// playerInTownLocked reports whether fp is currently inside townID.
+// Assumes playersMu is held.
+func (s *Server) playerInTownLocked(fp string, townID int64) bool {
+	if s == nil {
+		return false
+	}
+	p := s.players[fp]
+	return p != nil && p.townRef != nil && p.townRef.TownID == townID
 }
 
 // paintGate stamps the village's own 町 onto the world grid at the
 // row's home tile — the door mark is intrinsic to the village row (it
 // re-lands at every boot replay too, so the doorway never dissolves).
 func (s *Server) paintGate(row storage.WorldObject) {
+	if s == nil || s.state == nil {
+		return
+	}
 	w := s.state
 	s.absorbInto(row.HomeX, row.HomeY, 0, 0)
 	lx, ly := row.HomeX-w.wx0, row.HomeY-w.wy0
@@ -300,29 +512,127 @@ func (s *Server) paintGate(row storage.WorldObject) {
 
 // townAt resolves which town claims the absolute world tile (only
 // village rows whose anchored gate — the world tile 1 tile offset from
-// home — matches; a bare 町 stays paint).
+// home — matches; a bare 町 stays paint). If legacy/duplicate rows
+// collide on one anchor, the lowest row ID wins deterministically so
+// map iteration order can never flip the door's owner.
 func (s *Server) townAt(x, y int) int64 {
+	if s == nil {
+		return 0
+	}
+	var best int64
+	found := false
 	for _, o := range s.townRows {
-		if o.HomeX == x && o.HomeY == y {
-			return o.ID
+		if o.Kind != storage.ObjectVillage {
+			continue
+		}
+		if o.HomeX != x || o.HomeY != y {
+			continue
+		}
+		if !found || o.ID < best {
+			best = o.ID
+			found = true
 		}
 	}
-	return 0
+	if !found {
+		return 0
+	}
+	return best
 }
 
 // enterTown: the 町 step materializes the player inside the town's
 // doorway; the world tile they left from becomes the return anchor.
+// If another player already occupies the entry tile, the newcomer lands
+// on the nearest free walkable non-door tile instead of stacking.
 // Assumes the caller holds playersMu.
 func (s *Server) enterTown(p *Player, townID int64) {
+	if s == nil || p == nil {
+		return
+	}
 	t := s.townOrBuild(townID)
 	if t == nil {
 		return // the row vanished mid-step: stay put
 	}
+	x, y, ok := s.townEntrySpotLocked(t, p.Fingerprint)
+	if !ok {
+		if s.state != nil {
+			s.state.setEvent(p.Fingerprint,
+				fmt.Sprintf("%s's doorway is crowded — wait a breath", t.Name))
+		}
+		return
+	}
+	// entering a town swaps to the nested room: no stale world-side
+	// overlays carry across the threshold
+	s.clearTownOverlaysLocked(p.Fingerprint)
+	delete(s.stays, p.Fingerprint)
 	p.townRef = &townRef{TownID: townID, ReturnX: p.X, ReturnY: p.Y}
-	p.X, p.Y = t.EntryX, t.EntryY
-	s.state.setEvent(p.Fingerprint,
-		fmt.Sprintf("you enter %s — the town folds itself around you", t.Name))
+	p.X, p.Y = x, y
+	if s.state != nil {
+		s.state.setEvent(p.Fingerprint,
+			fmt.Sprintf("you enter %s — the town folds itself around you", t.Name))
+	}
 	slog.Info("player entered town", "town", t.Name, "fp", p.Fingerprint)
+}
+
+// townEntrySpotLocked picks the entry tile when free, else the nearest
+// walkable, NPC-free, unoccupied tile (never the exit door or off-grid).
+// Assumes playersMu is held.
+func (s *Server) townEntrySpotLocked(t *TownState, fp string) (int, int, bool) {
+	if t == nil || t.TW <= 0 || t.TH <= 0 {
+		return 0, 0, false
+	}
+	free := func(x, y int) bool {
+		if !townWalkable(t, x, y) {
+			return false
+		}
+		if x == t.ExitX && y == t.ExitY {
+			return false // exit door is traffic, not a spawn slot
+		}
+		for _, d := range t.Dots {
+			if d.X == x && d.Y == y {
+				return false
+			}
+		}
+		return s.townOccupiedByPlayer(t, fp, x, y) == ""
+	}
+	if free(t.EntryX, t.EntryY) {
+		return t.EntryX, t.EntryY, true
+	}
+	sx, sy := t.EntryX, t.EntryY
+	for r := 1; r <= t.TW+t.TH; r++ {
+		for dy := -r; dy <= r; dy++ {
+			for dx := -r; dx <= r; dx++ {
+				if dx != r && dx != -r && dy != r && dy != -r {
+					continue
+				}
+				x, y := sx+dx, sy+dy
+				if x < 0 || y < 0 || y >= t.TH || x >= t.TW {
+					continue
+				}
+				if free(x, y) {
+					return x, y, true
+				}
+			}
+		}
+	}
+	for y := 0; y < t.TH; y++ {
+		for x := 0; x < t.TW; x++ {
+			if free(x, y) {
+				return x, y, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// clearTownOverlaysLocked drops per-player overlays that cannot survive
+// crossing a town threshold. Assumes playersMu is held.
+func (s *Server) clearTownOverlaysLocked(fp string) {
+	if s == nil {
+		return
+	}
+	delete(s.talks, fp)
+	delete(s.stayOffers, fp)
+	delete(s.storeOf, fp)
 }
 
 // --- slice 3: talk + narration ------------------------------------------------
@@ -376,6 +686,7 @@ type Talk struct {
 	Role     string     `json:"role"`
 	Lines    []TalkLine `json:"lines"`
 	Line     int        `json:"-"`
+	townID   int64      // owning town row id (0 for manually seeded talks)
 }
 
 // narrKey is the narration-commit namespace: narr:<world>:<town>:<npc>.
@@ -387,6 +698,9 @@ func narrKey(worldID, townID int64, npc string) string {
 // semantics as the world, plus slice 3: the NPC bump OPENS A TALK.
 // Assumes the caller holds playersMu.
 func (s *Server) inTownInteract(p *Player, dx, dy int) *Player {
+	if s == nil || p == nil {
+		return p
+	}
 	r := p.townRef
 	if r == nil {
 		return p // defensive: callers dispatch only when townRef is set
@@ -399,10 +713,11 @@ func (s *Server) inTownInteract(p *Player, dx, dy int) *Player {
 		// drop town-bound overlays instead of dereferencing nil.
 		p.X, p.Y = r.ReturnX, r.ReturnY
 		p.townRef = nil
-		delete(s.talks, p.Fingerprint)
-		delete(s.stayOffers, p.Fingerprint)
-		delete(s.storeOf, p.Fingerprint)
-		w.setEvent(p.Fingerprint, "the town has vanished — you stand again on the dark road")
+		s.clearTownOverlaysLocked(p.Fingerprint)
+		delete(s.stays, p.Fingerprint)
+		if w != nil {
+			w.setEvent(p.Fingerprint, "the town has vanished — you stand again on the dark road")
+		}
 		return p
 	}
 	nx, ny := p.X+dx, p.Y+dy
@@ -410,11 +725,18 @@ func (s *Server) inTownInteract(p *Player, dx, dy int) *Player {
 	if nx == t.ExitX && ny == t.ExitY {
 		p.X, p.Y = r.ReturnX, r.ReturnY
 		p.townRef = nil
-		w.setEvent(p.Fingerprint, fmt.Sprintf("the gate swings you back out of %s", t.Name))
+		// leaving town drops every town-bound overlay (talk, standing
+		// inn offer, counter browse) so nothing leaks onto the world
+		s.clearTownOverlaysLocked(p.Fingerprint)
+		if w != nil {
+			w.setEvent(p.Fingerprint, fmt.Sprintf("the gate swings you back out of %s", t.Name))
+		}
 		return p
 	}
 	if !townWalkable(t, nx, ny) {
-		w.setEvent(p.Fingerprint, "the house wall blocks your way")
+		if w != nil {
+			w.setEvent(p.Fingerprint, "the house wall blocks your way")
+		}
 		return p
 	}
 	// NPC bump = the role decides (slice 4: the innkeep offers a bed
@@ -423,6 +745,15 @@ func (s *Server) inTownInteract(p *Player, dx, dy int) *Player {
 	// everyone else talks)
 	for i := range t.Dots {
 		if t.Dots[i].X == nx && t.Dots[i].Y == ny {
+			// a standing inn offer is modal for interactions: walking
+			// away clears it, but no other NPC talk/counter opens under it
+			if s.stayOffers[p.Fingerprint] != nil {
+				if w != nil {
+					w.setEvent(p.Fingerprint,
+						"the innkeeper waits for your answer — [enter] rest · [esc] decline")
+				}
+				return p
+			}
 			role, dot := t.Dots[i].Role, t.Dots[i]
 			switch {
 			case role == "innkeep":
@@ -430,8 +761,10 @@ func (s *Server) inTownInteract(p *Player, dx, dy int) *Player {
 			case role == "storekeep" && len(dot.Wares) > 0:
 				sh := s.tshopFor(t, i)
 				s.openStore(p, townStoreKey(t.ID, dot.Name), sh)
-				w.setEvent(p.Fingerprint, fmt.Sprintf("%s hails you — [1..%d] to trade",
-					dot.Name, len(sh.Lines)))
+				if w != nil {
+					w.setEvent(p.Fingerprint, fmt.Sprintf("%s hails you — [1..%d] to trade",
+						dot.Name, len(sh.Lines)))
+				}
 			default:
 				s.openTalk(p, t, i)
 			}
@@ -439,7 +772,9 @@ func (s *Server) inTownInteract(p *Player, dx, dy int) *Player {
 		}
 	}
 	if other := s.townOccupiedByPlayer(t, p.Fingerprint, nx, ny); other != "" {
-		w.setEvent(p.Fingerprint, fmt.Sprintf("%s stands in your way — talk later", other))
+		if w != nil {
+			w.setEvent(p.Fingerprint, fmt.Sprintf("%s stands in your way — talk later", other))
+		}
 		return p
 	}
 	p.X, p.Y = nx, ny
@@ -512,33 +847,102 @@ func (s *Server) townViewLocked(fp string, townID int64) World {
 
 // outDotsLocked renders the co-presence dots: every OTHER player in
 // this town shows up as their own marker (the shared-room effect).
-// Assumes playersMu is held.
+// Sorted for deterministic snapshots. Assumes playersMu is held.
 func outDotsLocked(s *Server, fp string, t *TownState) []Dot {
-	var others []Dot
+	if s == nil || t == nil {
+		return nil
+	}
+	type entry struct {
+		fp  string
+		dot Dot
+	}
+	var entries []entry
 	for id, other := range s.players {
 		if id == fp || other == nil || other.townRef == nil || other.townRef.TownID != t.ID {
 			continue
 		}
-		others = append(others, Dot{X: other.X, Y: other.Y,
-			Kind: "player_town", Count: 1, Name: other.Name})
+		entries = append(entries, entry{fp: id, dot: Dot{X: other.X, Y: other.Y,
+			Kind: "player_town", Count: 1, Name: other.Name}})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].fp < entries[j].fp })
+	others := make([]Dot, len(entries))
+	for i, e := range entries {
+		others[i] = e.dot
 	}
 	return others
 }
 
-// townVersionLocked folds the co-presence count into a stable version
-// base — town tiles never change in this slice; the roster re-count
-// nudges the version so player dots refresh when someone joins/leaves.
+// townStateSignature builds an exact, unambiguous snapshot string for
+// one town: identity, dimensions, doorway, tiles, roster (names/roles/
+// coords/wares), stay price, and the sorted co-presenter entries. It is
+// compared byte-for-byte so render versions never depend on hashing or
+// arithmetic collisions.
+func townStateSignature(t *TownState, players []string) string {
+	if t == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d;%d;%d,%d;%d,%d,%d,%d;%d;", t.ID, len(t.Name), t.TW, t.TH,
+		t.EntryX, t.EntryY, t.ExitX, t.ExitY, t.StayCost)
+	b.WriteString(t.Name)
+	b.WriteByte('|')
+	fmt.Fprintf(&b, "%d;", len(t.Tiles))
+	for _, row := range t.Tiles {
+		fmt.Fprintf(&b, "%d:", len(row))
+		b.WriteString(row)
+		b.WriteByte('|')
+	}
+	fmt.Fprintf(&b, "%d;", len(t.Dots))
+	for _, d := range t.Dots {
+		fmt.Fprintf(&b, "%d:", len(d.Name))
+		b.WriteString(d.Name)
+		b.WriteByte(':')
+		fmt.Fprintf(&b, "%d:", len(d.Role))
+		b.WriteString(d.Role)
+		b.WriteByte(':')
+		fmt.Fprintf(&b, "%d,%d,%d,%d;", d.X, d.Y, d.Count, len(d.Wares))
+		for _, w := range d.Wares {
+			fmt.Fprintf(&b, "%d:", len(w))
+			b.WriteString(w)
+			b.WriteByte(',')
+		}
+		b.WriteByte('|')
+	}
+	fmt.Fprintf(&b, "%d;", len(players))
+	for _, p := range players {
+		b.WriteString(p)
+		b.WriteByte('|')
+	}
+	return b.String()
+}
+
+// townVersionLocked returns the town snapshot's collision-safe,
+// monotonically assigned version. Every build gets a fresh process-wide
+// counter value (distinct towns with identical dims/rosters never
+// collide); when ANY visible state changes (a player enters/leaves or
+// moves inside the town, a roster/tile/store-cost refresh rebuilds the
+// town, etc.) the exact signature differs and the town receives the next
+// version. Unchanged repeated views keep the same version (no churn).
 // Assumes playersMu is held.
 func (s *Server) townVersionLocked(t *TownState) uint64 {
 	if t == nil {
 		return 0
 	}
-	base := uint64(t.TW)*1_000_000 + uint64(t.TH)*1_000
-	n := 0
-	for id := range s.players {
-		if p := s.players[id]; p != nil && p.townRef != nil && p.townRef.TownID == t.ID {
-			n++
+	var entries []string
+	if s != nil {
+		for id, p := range s.players {
+			if p == nil || p.townRef == nil || p.townRef.TownID != t.ID {
+				continue
+			}
+			entries = append(entries, fmt.Sprintf("%d:%s@%d,%d:%d:%s",
+				len(id), id, p.X, p.Y, len(p.Name), p.Name))
 		}
+		sort.Strings(entries)
 	}
-	return base + uint64(n)
+	sig := townStateSignature(t, entries)
+	if t.version == 0 || sig != t.versionSig {
+		t.version = nextTownVersion()
+		t.versionSig = sig
+	}
+	return t.version
 }
