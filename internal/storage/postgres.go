@@ -14,10 +14,13 @@ type Relational struct {
 	pool *pgxpool.Pool
 }
 
-// connectPostgres opens the pool (with startup retries) and migrates.
-func connectPostgres(ctx context.Context, dsn string, cfg Config) (*Relational, error) {
+// connectPool opens a pgx pool with startup retries shared by both
+// backends. The pool is only handed back after a successful ping; a
+// failed/exhausted retry closes any pool it opened and returns the
+// retry error (which already wraps "storage: connect <backend>").
+func connectPool(ctx context.Context, backend, dsn string, cfg Config) (*pgxpool.Pool, error) {
 	var pool *pgxpool.Pool
-	err := retry(ctx, "postgres", cfg.MaxRetries, cfg.RetryWait, func() error {
+	err := retry(ctx, backend, cfg.MaxRetries, cfg.RetryWait, func() error {
 		p, err := pgxpool.New(ctx, dsn)
 		if err != nil {
 			return err
@@ -33,6 +36,15 @@ func connectPostgres(ctx context.Context, dsn string, cfg Config) (*Relational, 
 		if pool != nil {
 			pool.Close()
 		}
+		return nil, err
+	}
+	return pool, nil
+}
+
+// connectPostgres opens the pool (with startup retries) and migrates.
+func connectPostgres(ctx context.Context, dsn string, cfg Config) (*Relational, error) {
+	pool, err := connectPool(ctx, "postgres", dsn, cfg)
+	if err != nil {
 		return nil, err
 	}
 
