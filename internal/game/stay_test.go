@@ -505,12 +505,7 @@ func TestStayMidSleepTownRemovalDoesNotHeal(t *testing.T) {
 		p.Coins = 20
 		p.HP, p.MaxHP, p.Mana, p.MaxMana = 3, 40, 1, 20
 		s.Command("fp", "stay-accept", 0)
-		fresh := storage.WorldObject{
-			ID: 7, Kind: storage.ObjectVillage, Name: "cradlehold",
-			HomeX: 50, HomeY: 12, Radius: 4,
-			Payload: json.RawMessage(`{"npcs":[{"type":"villager","name":"Rosie","x":3,"y":2}]}`),
-		}
-		s.registerTown(fresh)
+		s.registerTown(cradleholdRow(`{"npcs":[{"type":"villager","name":"Rosie","x":3,"y":2}]}`))
 		if s.stays["fp"] != nil {
 			t.Fatal("refresh with removed innkeep left sleep active")
 		}

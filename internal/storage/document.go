@@ -23,23 +23,8 @@ type Document struct {
 
 // connectDocument opens the pool for the document backend and migrates.
 func connectDocument(ctx context.Context, dsn string, cfg Config) (*Document, error) {
-	var pool *pgxpool.Pool
-	err := retry(ctx, "docdb", cfg.MaxRetries, cfg.RetryWait, func() error {
-		p, err := pgxpool.New(ctx, dsn)
-		if err != nil {
-			return err
-		}
-		if err := p.Ping(ctx); err != nil {
-			p.Close()
-			return err
-		}
-		pool = p
-		return nil
-	})
+	pool, err := connectPool(ctx, "docdb", dsn, cfg)
 	if err != nil {
-		if pool != nil {
-			pool.Close()
-		}
 		return nil, err
 	}
 

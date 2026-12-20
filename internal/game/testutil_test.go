@@ -41,6 +41,16 @@ func newTestWorld(t *testing.T, name string) *Server {
 
 const defaultInnkeepPayload = `{"npcs":[{"type":"innkeep","name":"Dunna","x":3,"y":2}]}`
 
+// cradleholdRow builds the shared cradlehold village row (id 7) with
+// the given authored payload.
+func cradleholdRow(payload string) storage.WorldObject {
+	return storage.WorldObject{
+		ID: 7, Kind: storage.ObjectVillage, Name: "cradlehold",
+		HomeX: 50, HomeY: 12, Radius: 4,
+		Payload: json.RawMessage(payload),
+	}
+}
+
 // newCradleholdTown builds the shared inn fixture: a fixed-seed world
 // with player fp inside town 7 ("cradlehold") carrying payload.
 func newCradleholdTown(t *testing.T, payload string) (*Server, *Player, *TownState) {
@@ -48,12 +58,7 @@ func newCradleholdTown(t *testing.T, payload string) (*Server, *Player, *TownSta
 	s := NewServerWorld(WorldSpec{Name: "cradlehold", Seed: testWorldSeed, WW: WorldW, WH: WorldH})
 	s.Join("fp", "guest")
 	p := s.players["fp"]
-	row := storage.WorldObject{
-		ID: 7, Kind: storage.ObjectVillage, Name: "cradlehold",
-		HomeX: 50, HomeY: 12, Radius: 4,
-		Payload: json.RawMessage(payload),
-	}
-	s.registerTown(row)
+	s.registerTown(cradleholdRow(payload))
 	s.enterTown(p, 7)
 	tc := s.townOrBuild(7)
 	if tc == nil {
