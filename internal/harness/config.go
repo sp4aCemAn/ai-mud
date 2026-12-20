@@ -154,6 +154,13 @@ func LoadConfig(path string) (Config, error) {
 func applyConfigEnv(cfg *Config) error {
 	// env overrides — lets e.g. Docker aim at a different host without
 	// editing the shared config file (see build/compose.yaml)
+	if v := os.Getenv("HARNESS_ENABLED"); v != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid HARNESS_ENABLED %q", v)
+		}
+		cfg.Enabled = b
+	}
 	if v := os.Getenv("HARNESS_BASE_URL"); v != "" {
 		cfg.BaseURL = v
 	}
@@ -173,8 +180,31 @@ func applyConfigEnv(cfg *Config) error {
 	if v := os.Getenv("HARNESS_INTERPRETER_API_KEY"); v != "" {
 		cfg.InterpreterAPIKey = v
 	}
+	if v := os.Getenv("HARNESS_TIMEOUT"); v != "" {
+		cfg.Timeout = v
+	}
+	if v := os.Getenv("HARNESS_TEMPERATURE"); v != "" {
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return fmt.Errorf("invalid HARNESS_TEMPERATURE %q", v)
+		}
+		cfg.Temperature = f
+	}
+	if v := os.Getenv("HARNESS_MAX_TOKENS"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid HARNESS_MAX_TOKENS %q", v)
+		}
+		cfg.MaxTokens = n
+	}
+	if v := os.Getenv("HARNESS_CADENCE"); v != "" {
+		cfg.Cadence = v
+	}
 	if v := os.Getenv("HARNESS_COOLDOWN"); v != "" {
 		cfg.Cooldown = v
+	}
+	if v := os.Getenv("HARNESS_TOOLS_PATH"); v != "" {
+		cfg.ToolsPath = v
 	}
 	if v := os.Getenv("HARNESS_MAX_RETRIES"); v != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(v))
