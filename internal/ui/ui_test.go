@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/sp4aceman/ai-mud/internal/auth"
 	"github.com/sp4aceman/ai-mud/internal/game"
@@ -28,20 +29,31 @@ func anonTestIdentity() auth.Identity {
 	return auth.Identity{Fingerprint: "", User: auth.User{ID: "guest", Name: "guest"}}
 }
 
+// newUITestWorld builds a fixed-seed flattened game server for UI tests
+// (never time-seeded / W_SEED dependent).
+func newUITestWorld(t *testing.T) *game.Server {
+	t.Helper()
+	world := game.NewServerWorld(game.WorldSpec{
+		Name: "uitest", Seed: 20260909, WW: game.WorldW, WH: game.WorldH,
+	})
+	world.DebugFlattenWorld()
+	return world
+}
+
 // newTestRouter wires the router to a real in-process game server, so
 // the gameplay flow is exercised end to end without any transport.
-func newTestRouter() (tea.Model, *game.Server) {
+func newTestRouter(t *testing.T) (tea.Model, *game.Server) {
+	t.Helper()
 	stateTickEvery = time.Millisecond // don't sleep in tests
-	world := game.NewServer()
-	world.DebugFlattenWorld() // deterministic terrain for positional asserts
+	world := newUITestWorld(t)
 	return NewRouter(testIdentity(), world), world
 }
 
 // newTestRouterWith is the same, with a chosen identity.
-func newTestRouterWith(id auth.Identity) (tea.Model, *game.Server) {
+func newTestRouterWith(t *testing.T, id auth.Identity) (tea.Model, *game.Server) {
+	t.Helper()
 	stateTickEvery = time.Millisecond
-	world := game.NewServer()
-	world.DebugFlattenWorld()
+	world := newUITestWorld(t)
 	return NewRouter(id, world), world
 }
 
@@ -63,40 +75,67 @@ func keyMsg(k string) tea.KeyMsg {
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
 }
 
-// drive feeds key presses to the router, resolving transition cmds.
+// testCmdTimeout bounds how long a test waits for a returned Cmd before
+// treating it as a UI timer (textinput blink / spinner tick) and moving
+// on without wall-clock sleeps.
+const testCmdTimeout = 15 * time.Millisecond
+
+func runCmdTimeout(cmd tea.Cmd) (tea.Msg, bool) {
+	if cmd == nil {
+		return nil, false
+	}
+	ch := make(chan tea.Msg, 1)
+	go func() { ch <- cmd() }()
+	select {
+	case msg := <-ch:
+		return msg, true
+	case <-time.After(testCmdTimeout):
+		return nil, false
+	}
+}
+
+// drive feeds key presses to the router, resolving immediate transition
+// cmds while treating blink/tick cmds as background noise.
 func drive(t *testing.T, r tea.Model, keys ...string) tea.Model {
 	t.Helper()
 	for _, k := range keys {
 		m, cmd := r.Update(keyMsg(k))
 		r = m
-		if cmd != nil {
-			if msg := cmd(); msg != nil {
-				m, _ = r.Update(msg)
-				r = m
-			}
+		if msg, ok := runCmdTimeout(cmd); ok && msg != nil {
+			m, _ = r.Update(msg)
+			r = m
 		}
 	}
 	return r
 }
 
-// pump feeds msg to the router and executes every returned cmd
-// recursively (a mini bubbletea runtime) until the queue drains or the
-// message budget is hit. The queue must fully drain: a transition cmd
-// produced by the last message would otherwise be lost.
+// pump feeds msg to the router and executes returned cmds recursively (a
+// mini bubbletea runtime) until the queue drains. It fails if the queue
+// does not drain within budget instead of silently returning a partially
+// progressed model. Self-rescheduling state ticks are processed once but
+// not followed forever; spinner tick timers are substituted with their
+// immediate tick message shape so tests don't sleep.
 func pump(t *testing.T, r tea.Model, first tea.Msg, budget int) tea.Model {
 	t.Helper()
 	msgs := []tea.Msg{first}
 	processed := 0
-	for len(msgs) > 0 && processed < budget {
+	for len(msgs) > 0 {
+		if processed >= budget {
+			t.Fatalf("pump exhausted %d-message budget with %d messages still queued",
+				budget, len(msgs))
+		}
 		msg := msgs[0]
 		msgs = msgs[1:]
 		processed++
 		m, cmd := r.Update(msg)
 		r = m
-		if cmd != nil {
-			if got := cmd(); got != nil {
-				msgs = append(msgs, got)
-			}
+		if _, isStateTick := msg.(stateTickMsg); isStateTick {
+			continue // don't follow the infinite tick chain in tests
+		}
+		if got, ok := runCmdTimeout(cmd); ok && got != nil {
+			msgs = append(msgs, got)
+		} else if _, isSpinner := msg.(spinner.TickMsg); isSpinner {
+			msgs = append(msgs, spinner.TickMsg{})
 		}
 	}
 	return r
@@ -105,7 +144,7 @@ func pump(t *testing.T, r tea.Model, first tea.Msg, budget int) tea.Model {
 func activeScreen(r Router) tea.Model { return r.screen } // --- router / navigation ----------------------------------------------------
 
 func TestRouterLandingNavigation(t *testing.T) {
-	r, _ := newTestRouter()
+	r, _ := newTestRouter(t)
 
 	// [1] → auth screen
 	r = drive(t, r, "1")
@@ -133,7 +172,7 @@ func TestRouterLandingNavigation(t *testing.T) {
 }
 
 func TestAuthScreenRouteAEndsInGame(t *testing.T) {
-	r, world := newTestRouter()
+	r, world := newTestRouter(t)
 	r = drive(t, r, "1")
 
 	r = pump(t, r, spinner.TickMsg{}, 300)
@@ -154,7 +193,7 @@ func TestAuthScreenRouteAEndsInGame(t *testing.T) {
 func TestWizardFullWalk(t *testing.T) {
 	// anonymous session: minting an account — the password reveal is
 	// mandatory (it's the body's only credential)
-	r, _ := newTestRouterWith(anonTestIdentity())
+	r, _ := newTestRouterWith(t, anonTestIdentity())
 	r = drive(t, r, "2")
 
 	// invalid name rejected (stays on name step)
@@ -183,6 +222,15 @@ func TestWizardFullWalk(t *testing.T) {
 	if gs.id.User.Name != "Thor" || !gs.id.Verified {
 		t.Fatalf("identity should be the new account, verified: %+v", gs.id)
 	}
+	m, _ := r.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	r = m.(Router)
+	view := r.View()
+	if !strings.Contains(view, "@") || !strings.Contains(view, "hp") {
+		t.Fatalf("fresh account should enter a rendered game screen: %q", view)
+	}
+	if strings.Contains(view, w.reveal) {
+		t.Fatal("rendered game screen leaked the one-time password")
+	}
 }
 
 func TestWizardKeyedFreshShowsFallbackReveal(t *testing.T) {
@@ -192,7 +240,7 @@ func TestWizardKeyedFreshShowsFallbackReveal(t *testing.T) {
 	id := testIdentity()
 	id.AccountFresh = true
 	id.NewPassword = "generated-never-typed-1"
-	r, _ := newTestRouterWith(id)
+	r, _ := newTestRouterWith(t, id)
 
 	r = drive(t, r, "2", "T", "h", "o", "r", "enter", "enter", "y")
 	w, ok := activeScreen(r.(Router)).(charWizard)
@@ -210,8 +258,14 @@ func TestWizardKeyedFreshShowsFallbackReveal(t *testing.T) {
 	if gs.id.User.Name != "Thor" || gs.id.NewPassword != "" || gs.id.AccountFresh {
 		t.Fatalf("identity should keep chosen name and consume the one-shot password: %+v", gs.id)
 	}
-	if r.View() == "" {
-		t.Fatal("game view should render")
+	m, _ := r.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	r = m.(Router)
+	view := r.View()
+	if !strings.Contains(view, "@") || !strings.Contains(view, "hp") {
+		t.Fatalf("game view should render player + HUD: %q", view)
+	}
+	if strings.Contains(view, id.NewPassword) {
+		t.Fatalf("game view leaked the one-shot fallback password: %q", view)
 	}
 }
 
@@ -219,7 +273,7 @@ func TestWizardKeyedFreshShowsFallbackReveal(t *testing.T) {
 func TestWizardKeyedExisting(t *testing.T) {
 	id := testIdentity() // keyed, non-fresh
 	id.AccountFresh = false
-	r, _ := newTestRouterWith(id)
+	r, _ := newTestRouterWith(t, id)
 	r = drive(t, r, "2", "T", "h", "o", "r", "enter", "enter", "y")
 	if _, ok := activeScreen(r.(Router)).(GameScreen); !ok {
 		t.Fatalf("keyed non-fresh sessions should enter the world, got %T", activeScreen(r.(Router)))
@@ -227,7 +281,7 @@ func TestWizardKeyedExisting(t *testing.T) {
 }
 
 func TestWizardEscBacksOut(t *testing.T) {
-	r, _ := newTestRouter()
+	r, _ := newTestRouter(t)
 	r = drive(t, r, "2", "T", "h", "o", "r", "enter") // name → class
 	r = drive(t, r, "esc")                            // class → name
 	if w := activeScreen(r.(Router)).(charWizard); w.step != stepName {
@@ -240,7 +294,7 @@ func TestWizardEscBacksOut(t *testing.T) {
 }
 
 func TestWizardRestartWithN(t *testing.T) {
-	r, _ := newTestRouter()
+	r, _ := newTestRouter(t)
 	r = drive(t, r, "2", "T", "h", "o", "r", "enter", "enter", "n")
 	w := activeScreen(r.(Router)).(charWizard)
 	if w.step != stepName || w.name != "" {
@@ -251,7 +305,7 @@ func TestWizardRestartWithN(t *testing.T) {
 func TestRevealEscReturnsToLandingWithAccountRetained(t *testing.T) {
 	// approved behavior (OQ-5): confirm is the last editable step;
 	// reveal Esc must never return to confirm/re-create the account.
-	r, _ := newTestRouterWith(anonTestIdentity())
+	r, _ := newTestRouterWith(t, anonTestIdentity())
 	r = drive(t, r, "2", "T", "h", "o", "r", "enter", "enter", "y", "esc")
 	landing, ok := activeScreen(r.(Router)).(Landing)
 	if !ok {
@@ -280,7 +334,7 @@ func TestRevealEscReturnsToLandingWithAccountRetained(t *testing.T) {
 
 func gameScreenAfterJoin(t *testing.T) (tea.Model, *game.Server) {
 	t.Helper()
-	r, world := newTestRouter()
+	r, world := newTestRouter(t)
 	r = drive(t, r, "1")
 	r = pump(t, r, spinner.TickMsg{}, 300)
 	world.DebugFlattenWorld() // the resize regen re-rolls terrain — flatten again
@@ -381,19 +435,41 @@ func TestGameViewRenders(t *testing.T) {
 }
 
 func TestShortFP(t *testing.T) {
-	if got := shortFP("SHA256:AbCdEf1234567890"); !strings.HasSuffix(got, "34567890") {
-		t.Fatalf("long fp should truncate to tail, got %q", got)
+	const long = "SHA256:AbCdEf1234567890"
+	if got, want := shortFP(long), "…"+long[len(long)-8:]; got != want {
+		t.Fatalf("long fp = %q, want %q", got, want)
 	}
 	if got := shortFP(""); got != "anonymous" {
 		t.Fatalf("empty fp should say anonymous, got %q", got)
+	}
+	// Boundary: exactly 12 bytes is returned untouched; 13 truncates to
+	// ellipsis + last 8 bytes.
+	const exact12 = "123456789012"
+	if got := shortFP(exact12); got != exact12 {
+		t.Fatalf("12-byte fp changed: %q", got)
+	}
+	const thirteen = "1234567890123"
+	if got, want := shortFP(thirteen), "…"+thirteen[len(thirteen)-8:]; got != want {
+		t.Fatalf("13-byte fp = %q, want %q", got, want)
 	}
 }
 
 // --- name validation ----------------------------------------------------------
 
 func TestValidName(t *testing.T) {
-	valid := []string{"Thor", "xena1", "A0b9", "grim thistle", "Fir Two"}
-	invalid := []string{"", "ab", "1leading", "waytoolongnameaaaa", "sym!"}
+	valid := []string{
+		"Thor", "xena1", "A0b9", "grim thistle", "Fir Two",
+		"Abe",              // 3 runes (lower boundary)
+		"Abcdefghijklmnop", // 16 runes (upper boundary)
+		"Abc Defghijklmno", // 16 runes with one internal space
+	}
+	invalid := []string{
+		"", "ab", "1leading", "waytoolongnameaaaa", "sym!",
+		"Ab",                // 2 runes (below minimum)
+		"Abcdefghijklmnopq", // 17 runes (above maximum)
+		"A  B",              // double space
+		"Abc-",              // stray symbol
+	}
 	for _, n := range valid {
 		if !ValidName(n) {
 			t.Errorf("%q should be valid", n)
@@ -565,14 +641,6 @@ func gateRow(t *testing.T, g GameScreen, yWorld int) []rune {
 	return []rune(lines[ry])
 }
 
-func displayWidth(row []rune) int {
-	w := 0
-	for _, r := range row {
-		w += glyphCellWidth(r)
-	}
-	return w
-}
-
 func TestGateGlyphWalkableAndPainted(t *testing.T) {
 	r, world := gameScreenAfterJoin(t)
 	gs := activeScreen(r.(Router)).(GameScreen)
@@ -592,11 +660,12 @@ func TestGateGlyphWalkableAndPainted(t *testing.T) {
 	rowBefore := gateRow(t, gs, spawnY)
 	gateIdx := spawnX + 1 - gs.camX
 	// the DATA keeps the canonical wide kanji, the RENDER maps it to a
-	// 1-cell block — rows render uniform width again
+	// 1-cell block — rows render uniform width again. Measure with a
+	// real terminal-width library, not the renderer's own helper.
 	if rowBefore[gateIdx] != '#' {
 		t.Fatalf("gate glyph not rendered as the 1-cell block: %q", string(rowBefore))
 	}
-	if w := displayWidth(rowBefore); w != game.WorldW {
+	if w := ansi.StringWidth(string(rowBefore)); w != game.WorldW {
 		t.Fatalf("gate row must render one cell per tile: width=%d want=%d", w, game.WorldW)
 	}
 
@@ -611,26 +680,15 @@ func TestGateGlyphWalkableAndPainted(t *testing.T) {
 	rowOver := []rune(lines[spawnY-gs.camY])
 	// '@' composites over the gate in the render — plain one-cell math
 	// (the gate renders as the 1-cell block, no wide-cell ambiguity)
-	if w := displayWidth(rowOver); w != game.WorldW {
+	if w := ansi.StringWidth(string(rowOver)); w != game.WorldW {
 		t.Fatalf("row under the player must stay aligned: %d want %d", w, game.WorldW)
 	}
 	overIdx := gs.p.X - gs.camX
 	if overIdx >= len(rowOver) || rowOver[overIdx] != '@' {
 		t.Fatalf("@ must sit over the gate tile: %q", string(rowOver))
 	}
-	if displayWidth(rowBefore) != displayWidth(rowOver) {
+	if ansi.StringWidth(string(rowBefore)) != ansi.StringWidth(string(rowOver)) {
 		t.Fatalf("splice must not change row display width")
-	}
-}
-
-func TestGlyphCellWidth(t *testing.T) {
-	// the bail-out clause: wide-cell paint is ambiguous across SSH
-	// clients — the gate renders as a 1-cell block, so all accounting
-	// is plain one-cell math now
-	for _, r := range []rune{'町', 'x', '#', ';', '$'} {
-		if glyphCellWidth(r) != 1 {
-			t.Fatalf("%q must stay one cell", r)
-		}
 	}
 }
 
@@ -657,7 +715,6 @@ func TestUIDrivesTownDoor(t *testing.T) {
 	if world.TileAt(doorX, doorY) != game.TileGate {
 		t.Fatal("the village's 町 did not paint intrinsically")
 	}
-	_ = gs
 
 	// position the player adjacent (movement is movement-tests' job)
 	if p, ok := world.State("SHA256:testfp"); ok {
@@ -722,11 +779,13 @@ func TestUIStoreOverlayInTown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("place village: %v", err)
 	}
-	_ = obj
+	if obj.ID == 0 {
+		t.Fatal("placed village missing id")
+	}
 
 	// step onto the door
 	if p, ok := world.State("SHA256:testfp"); !ok {
-		t.Skip("player not present")
+		t.Fatal("player not present")
 	} else {
 		p.X, p.Y = villX-1, villY
 		world.DebugSetPlayer("SHA256:testfp", p)
@@ -738,8 +797,6 @@ func TestUIStoreOverlayInTown(t *testing.T) {
 
 	// inside: find Quinn, set the testing rig beside him, bump east
 	tp := world.DebugTownRef("SHA256:testfp")
-	gs = activeScreen(r.(Router)).(GameScreen)
-	_ = gs
 	tc := world.DebugTown(tp.TownID)
 	if tc == nil {
 		t.Fatal("town state")
@@ -847,6 +904,7 @@ type fakeCombat struct {
 	world    game.World
 	result   game.Result
 	commands []string
+	resizes  [][2]int
 }
 
 func newFakeCombat() *fakeCombat {
@@ -876,12 +934,30 @@ func (f *fakeCombat) Interact(string, int, int) game.Result {
 }
 func (f *fakeCombat) Command(_ string, cmd string, _ int) game.Result {
 	f.commands = append(f.commands, cmd)
-	if cmd == "close" {
+	switch cmd {
+	case "close":
 		f.result.Shop = nil
+	case "talk-close":
+		f.result.Talk = nil
+	case "stay-accept":
+		if f.result.Stay != nil && f.result.Stay.Offer {
+			st := *f.result.Stay
+			st.Offer = false
+			st.Lines = []string{"rest"}
+			st.Stage = 0
+			f.result.Stay = &st
+		}
+	case "stay-decline", "stay-cancel":
+		f.result.Stay = nil
+	case "flee":
+		f.result.Fight = nil
 	}
 	return f.result
 }
-func (f *fakeCombat) Resize(string, int, int) game.Result { return f.result }
+func (f *fakeCombat) Resize(_ string, w, h int) game.Result {
+	f.resizes = append(f.resizes, [2]int{w, h})
+	return f.result
+}
 
 func fakeGameIdentity() auth.Identity {
 	return auth.Identity{
@@ -894,8 +970,7 @@ func fakeGameIdentity() auth.Identity {
 func TestNewRouterDirectGameLandsInGame(t *testing.T) {
 	stateTickEvery = time.Millisecond
 	accts := auth.NewAccounts(nil)
-	world := game.NewServer()
-	world.DebugFlattenWorld()
+	world := newUITestWorld(t)
 	id := testIdentity()
 
 	r := NewRouterDirectGame(id, world, accts)
@@ -1267,12 +1342,333 @@ func TestRenderSanitizesDynamicText(t *testing.T) {
 		}(),
 	}
 	for name, out := range cases {
-		if strings.Contains(out, "\x1b[31m") || strings.Contains(out, "\x1b]52") {
+		if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") || strings.Contains(out, "\r") {
 			t.Errorf("%s render leaked raw escape/control sequence: %q", name, out)
 		}
 		if !strings.Contains(out, "Q") {
 			t.Errorf("%s render lost sanitized visible text: %q", name, out)
 		}
+	}
+}
+
+func TestWindowSizeDebouncesIntoOneResize(t *testing.T) {
+	accts := auth.NewAccounts(nil)
+	fc := newFakeCombat()
+	gs := newGameScreen(fakeGameIdentity(), fc, accts)
+
+	m, cmd := gs.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	gs = m.(GameScreen)
+	if cmd == nil || !gs.resizeScheduled {
+		t.Fatalf("first WindowSizeMsg should schedule one resize: cmd=%v scheduled=%v", cmd != nil, gs.resizeScheduled)
+	}
+	if gs.pendingResizeW != 80 || gs.pendingResizeH != 24 {
+		t.Fatalf("pending resize = %dx%d, want 80x24", gs.pendingResizeW, gs.pendingResizeH)
+	}
+	if len(fc.resizes) != 0 {
+		t.Fatalf("resize fired before debounce trail: %v", fc.resizes)
+	}
+
+	// A second WindowSizeMsg within the same burst coalesces: no second
+	// timer, only the latest pending dimensions stick.
+	m, cmd = gs.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+	gs = m.(GameScreen)
+	if cmd != nil {
+		t.Fatal("coalesced WindowSizeMsg must not schedule a second resize timer")
+	}
+	if !gs.resizeScheduled || gs.pendingResizeW != 90 || gs.pendingResizeH != 30 {
+		t.Fatalf("coalesced pending state wrong: scheduled=%v dims=%dx%d",
+			gs.resizeScheduled, gs.pendingResizeW, gs.pendingResizeH)
+	}
+	if len(fc.resizes) != 0 {
+		t.Fatalf("resize fired mid-burst: %v", fc.resizes)
+	}
+
+	// The trailing resizeDoneMsg fires exactly one Resize with the last
+	// burst dimensions (world growth floor applied).
+	m, cmd = gs.Update(resizeDoneMsg{})
+	gs = m.(GameScreen)
+	if cmd != nil || gs.resizeScheduled {
+		t.Fatalf("resizeDone should clear scheduling without new cmd: cmd=%v scheduled=%v", cmd != nil, gs.resizeScheduled)
+	}
+	if len(fc.resizes) != 1 {
+		t.Fatalf("Resize calls = %d, want 1: %v", len(fc.resizes), fc.resizes)
+	}
+	field := innerSize(90, 30)
+	wantW, wantH := field.w, field.h
+	if fc.world.W > wantW {
+		wantW = fc.world.W
+	}
+	if fc.world.H > wantH {
+		wantH = fc.world.H
+	}
+	if fc.resizes[0] != [2]int{wantW, wantH} {
+		t.Fatalf("Resize args = %v, want [%d %d]", fc.resizes[0], wantW, wantH)
+	}
+}
+
+func TestGameModalsDispatchByKey(t *testing.T) {
+	accts := auth.NewAccounts(nil)
+
+	t.Run("talk", func(t *testing.T) {
+		fc := newFakeCombat()
+		fc.result.Talk = &game.Talk{
+			Name: "Rosie", TownName: "Inn",
+			Lines: []game.TalkLine{{Text: "hello"}, {Text: "bye"}},
+		}
+		gs := newGameScreen(fakeGameIdentity(), fc, accts)
+		m, _ := gs.Update(stateTickMsg{})
+		gs = m.(GameScreen)
+		fc.commands = nil // drop the tick's refresh "noop"
+		if gs.talk == nil {
+			t.Fatal("state tick did not mount talk overlay")
+		}
+		if view := renderTalk(gs.talk); !strings.Contains(view, "Rosie") ||
+			!strings.Contains(view, "next (1/2)") {
+			t.Fatalf("talk render missing content/pager: %q", view)
+		}
+		// Movement keys are swallowed while a modal is open.
+		before := len(fc.commands)
+		m, _ = gs.Update(keyMsg("l"))
+		gs = m.(GameScreen)
+		if len(fc.commands) != before {
+			t.Fatalf("movement leaked through talk modal: %v", fc.commands)
+		}
+		m, _ = gs.Update(keyMsg("enter"))
+		gs = m.(GameScreen)
+		if len(fc.commands) != 1 || fc.commands[0] != "talk-advance" {
+			t.Fatalf("enter did not dispatch talk-advance: %v", fc.commands)
+		}
+		m, _ = gs.Update(keyMsg("esc"))
+		gs = m.(GameScreen)
+		if len(fc.commands) != 2 || fc.commands[1] != "talk-close" {
+			t.Fatalf("esc did not dispatch talk-close: %v", fc.commands)
+		}
+		if gs.talk != nil {
+			t.Fatalf("closed talk overlay survived: %+v", gs.talk)
+		}
+	})
+
+	t.Run("fight", func(t *testing.T) {
+		fc := newFakeCombat()
+		fc.result.Fight = &game.Fight{
+			Name: "wights", Count: 1, EnemyHP: 5, EnemyMaxHP: 5,
+			PlayerHP: 10, PlayerMaxHP: 10,
+		}
+		gs := newGameScreen(fakeGameIdentity(), fc, accts)
+		m, _ := gs.Update(stateTickMsg{})
+		gs = m.(GameScreen)
+		fc.commands = nil // drop the tick's refresh "noop"
+		if gs.fight == nil {
+			t.Fatal("state tick did not mount fight overlay")
+		}
+		if view := renderFight(gs.fight); !strings.Contains(view, "unholy duel") ||
+			!strings.Contains(view, "[a]ttack") {
+			t.Fatalf("fight render missing actions: %q", view)
+		}
+		m, _ = gs.Update(keyMsg("a"))
+		gs = m.(GameScreen)
+		m, _ = gs.Update(keyMsg("c"))
+		gs = m.(GameScreen)
+		m, _ = gs.Update(keyMsg("esc"))
+		gs = m.(GameScreen)
+		want := []string{"attack", "cast", "flee"}
+		if len(fc.commands) != len(want) {
+			t.Fatalf("fight key dispatch = %v, want %v", fc.commands, want)
+		}
+		for i := range want {
+			if fc.commands[i] != want[i] {
+				t.Fatalf("fight command %d = %q, want %q (all=%v)",
+					i, fc.commands[i], want[i], fc.commands)
+			}
+		}
+		if gs.fight != nil {
+			t.Fatalf("fled fight overlay survived: %+v", gs.fight)
+		}
+	})
+
+	t.Run("stay offer accept and cancel", func(t *testing.T) {
+		fc := newFakeCombat()
+		fc.result.Stay = &game.Stay{TownName: "Inn", Keeper: "Dunna", Cost: 5, Offer: true}
+		gs := newGameScreen(fakeGameIdentity(), fc, accts)
+		m, _ := gs.Update(stateTickMsg{})
+		gs = m.(GameScreen)
+		fc.commands = nil // drop the tick's refresh "noop"
+		if gs.stay == nil || !gs.stay.Offer {
+			t.Fatalf("state tick did not mount stay offer: %+v", gs.stay)
+		}
+		if view := renderStay(gs.stay); !strings.Contains(view, "a bed takes 5 coins") ||
+			!strings.Contains(view, "[enter] sleep") {
+			t.Fatalf("offer render wrong: %q", view)
+		}
+		m, _ = gs.Update(keyMsg("enter"))
+		gs = m.(GameScreen)
+		if len(fc.commands) != 1 || fc.commands[0] != "stay-accept" {
+			t.Fatalf("enter did not dispatch stay-accept: %v", fc.commands)
+		}
+		if gs.stay == nil || gs.stay.Offer {
+			t.Fatalf("accepted sleep overlay not active: %+v", gs.stay)
+		}
+		if view := renderStay(gs.stay); !strings.Contains(view, "sleeping 1/1") {
+			t.Fatalf("active stay render wrong: %q", view)
+		}
+		m, _ = gs.Update(keyMsg("esc"))
+		gs = m.(GameScreen)
+		if len(fc.commands) != 2 || fc.commands[1] != "stay-cancel" {
+			t.Fatalf("esc did not dispatch stay-cancel: %v", fc.commands)
+		}
+		if gs.stay != nil {
+			t.Fatalf("cancelled stay overlay survived: %+v", gs.stay)
+		}
+	})
+
+	t.Run("stay offer decline", func(t *testing.T) {
+		fc := newFakeCombat()
+		fc.result.Stay = &game.Stay{TownName: "Inn", Keeper: "Dunna", Cost: 5, Offer: true}
+		gs := newGameScreen(fakeGameIdentity(), fc, accts)
+		m, _ := gs.Update(stateTickMsg{})
+		gs = m.(GameScreen)
+		fc.commands = nil // drop the tick's refresh "noop"
+		m, _ = gs.Update(keyMsg("esc"))
+		gs = m.(GameScreen)
+		if len(fc.commands) != 1 || fc.commands[0] != "stay-decline" {
+			t.Fatalf("esc did not dispatch stay-decline: %v", fc.commands)
+		}
+		if gs.stay != nil {
+			t.Fatalf("declined offer overlay survived: %+v", gs.stay)
+		}
+	})
+}
+
+func TestVerifyOverlayErrorsAndQuitGuard(t *testing.T) {
+	accts := auth.NewAccounts(nil)
+	if _, _, err := accts.CreateNamed("Taken"); err != nil {
+		t.Fatalf("CreateNamed Taken: %v", err)
+	}
+	acc, _, err := accts.CreateNamed("Thor")
+	if err != nil {
+		t.Fatalf("CreateNamed Thor: %v", err)
+	}
+	id := accts.IdentityForAccount(acc) // unacked anonymous account
+	var m tea.Model = NewRouterDirectGame(id, nil, accts)
+	gs := activeScreen(m.(Router)).(GameScreen)
+	if !gs.unverified {
+		t.Fatal("unacked account should carry unverified state")
+	}
+
+	// Unverified quit guard: first ctrl+c warns, second quits.
+	m, cmd := gs.Update(keyMsg("ctrl+c"))
+	gs = m.(GameScreen)
+	if cmd != nil || !gs.quitAsk {
+		t.Fatalf("first unverified ctrl+c should only arm quit guard: cmd=%v quitAsk=%v", cmd != nil, gs.quitAsk)
+	}
+	m, cmd = gs.Update(keyMsg("ctrl+c"))
+	gs = m.(GameScreen)
+	if cmd == nil {
+		t.Fatal("second ctrl+c should return tea.Quit")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("second ctrl+c did not quit: %T", cmd())
+	}
+
+	// Open verify overlay and drive mode-specific validation errors.
+	m, _ = gs.Update(keyMsg("v"))
+	gs = m.(GameScreen)
+	if !gs.verify {
+		t.Fatal("v should open verify overlay")
+	}
+	m, _ = gs.Update(keyMsg("n"))
+	gs = m.(GameScreen)
+	m, _ = gs.Update(keyMsg("enter"))
+	gs = m.(GameScreen)
+	if !strings.Contains(gs.vErr, "name cannot be empty") {
+		t.Fatalf("empty name error wrong: %q", gs.vErr)
+	}
+	for _, ch := range []string{"a", "b"} {
+		m, _ = gs.Update(keyMsg(ch))
+		gs = m.(GameScreen)
+	}
+	m, _ = gs.Update(keyMsg("enter"))
+	gs = m.(GameScreen)
+	if !strings.Contains(gs.vErr, "3–16") {
+		t.Fatalf("invalid name error wrong: %q", gs.vErr)
+	}
+
+	// Renaming onto an existing account surfaces a taken error and leaves
+	// both accounts intact.
+	m, _ = gs.Update(keyMsg("esc"))
+	gs = m.(GameScreen)
+	m, _ = gs.Update(keyMsg("n"))
+	gs = m.(GameScreen)
+	for _, ch := range []string{"T", "a", "k", "e", "n"} {
+		m, _ = gs.Update(keyMsg(ch))
+		gs = m.(GameScreen)
+	}
+	m, _ = gs.Update(keyMsg("enter"))
+	gs = m.(GameScreen)
+	if !strings.Contains(gs.vErr, "taken") {
+		t.Fatalf("rename conflict error wrong: %q", gs.vErr)
+	}
+	if _, err := accts.Account("Thor"); err != nil {
+		t.Fatalf("conflicting rename lost Thor: %v", err)
+	}
+	if _, err := accts.Account("Taken"); err != nil {
+		t.Fatalf("conflicting rename damaged Taken: %v", err)
+	}
+
+	// Weak password is rejected by the shared auth policy; account stays
+	// unverified and the overlay stays open.
+	m, _ = gs.Update(keyMsg("esc"))
+	gs = m.(GameScreen)
+	m, _ = gs.Update(keyMsg("p"))
+	gs = m.(GameScreen)
+	for _, ch := range []string{"s", "h", "o", "r", "t", "1", "2"} {
+		m, _ = gs.Update(keyMsg(ch))
+		gs = m.(GameScreen)
+	}
+	m, _ = gs.Update(keyMsg("enter"))
+	gs = m.(GameScreen)
+	if gs.vErr == "" || gs.vMode != "pass" {
+		t.Fatalf("weak password should fail in place: err=%q mode=%q", gs.vErr, gs.vMode)
+	}
+	if verified, _ := accts.Verified("Thor"); verified {
+		t.Fatal("weak password must not verify the account")
+	}
+
+	// A policy-valid password succeeds and swaps to the verified identity.
+	m, _ = gs.Update(keyMsg("esc"))
+	gs = m.(GameScreen)
+	m, _ = gs.Update(keyMsg("p"))
+	gs = m.(GameScreen)
+	for _, ch := range strings.Split("catnap123456", "") {
+		m, _ = gs.Update(keyMsg(ch))
+		gs = m.(GameScreen)
+	}
+	m, swapCmd := gs.Update(keyMsg("enter"))
+	gs = m.(GameScreen)
+	if swapCmd == nil {
+		t.Fatalf("valid password should swap identity (err=%q)", gs.vErr)
+	}
+	swap, ok := swapCmd().(identitySwapMsg)
+	if !ok || swap.next != ScreenGame || swap.id.User.Name != "Thor" || !swap.id.Verified {
+		t.Fatalf("valid password swap wrong: %#v", swapCmd())
+	}
+	if verified, _ := accts.Verified("Thor"); !verified {
+		t.Fatal("valid password did not verify Thor")
+	}
+
+	// Verified identities never open the verify overlay and quit at once.
+	verifiedGS := newGameScreen(fakeGameIdentity(), newFakeCombat(), accts)
+	m, _ = verifiedGS.Update(keyMsg("v"))
+	verifiedGS = m.(GameScreen)
+	if verifiedGS.verify {
+		t.Fatal("verified identity must not open verify overlay")
+	}
+	_, quitCmd := verifiedGS.Update(keyMsg("ctrl+c"))
+	if quitCmd == nil {
+		t.Fatal("verified ctrl+c should quit immediately")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("verified ctrl+c did not quit: %T", quitCmd())
 	}
 }
 

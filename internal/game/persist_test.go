@@ -2,10 +2,27 @@ package game
 
 import (
 	"encoding/json"
+	"reflect"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
+
+// liveEnemyByName returns a snapshot of the live enemy with name.
+func liveEnemyByName(t *testing.T, s *Server, name string) Enemy {
+	t.Helper()
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	for _, e := range s.state.enemies {
+		if e != nil && e.Name == name {
+			return *e
+		}
+	}
+	t.Fatalf("live enemy %q missing", name)
+	return Enemy{}
+}
 
 func TestNewServerWorldReplaysObjects(t *testing.T) {
 	s := NewServerWorld(WorldSpec{
@@ -15,6 +32,7 @@ func TestNewServerWorldReplaysObjects(t *testing.T) {
 		WH:   WorldH,
 		Objects: []storage.WorldObject{
 			{
+				ID:      11,
 				Kind:    storage.ObjectEnemyGroup,
 				Name:    "black choir",
 				HomeX:   5,
@@ -22,16 +40,24 @@ func TestNewServerWorldReplaysObjects(t *testing.T) {
 				Payload: json.RawMessage(`{"count":2,"level":2}`),
 			},
 			{
+				ID:      12,
 				Kind:    storage.ObjectMerchant,
 				Name:    "ashfen peddler",
 				HomeX:   3, // deliberately unfriendly spawn — engine should pick a spot
 				HomeY:   3,
 				Payload: json.RawMessage(`{"wares":["rope"]}`),
 			},
+			{
+				ID:    13,
+				Kind:  storage.ObjectEdit,
+				Name:  "road",
+				Tiles: json.RawMessage(`[{"x":2,"y":2,"g":"T"}]`),
+			},
 		},
 	})
 
-	// the authored enemy group is live with its authored stats
+	// the authored enemy group is live with its authored stats, walkable
+	// position, and row linkage preserved.
 	rows := s.Enemies()
 	found := false
 	for _, e := range rows {
@@ -40,26 +66,57 @@ func TestNewServerWorldReplaysObjects(t *testing.T) {
 			if e.Count != 2 || e.Level != 2 {
 				t.Fatalf("spec not honored: %+v", e)
 			}
-			if e.X < 0 || e.Y < 0 || e.X >= s.state.ww || e.Y >= s.state.wh {
-				t.Fatalf("authored group out of world: %d,%d", e.X, e.Y)
+			s.playersMu.Lock()
+			walkablePos := s.state.walkableAt(e.X, e.Y)
+			s.playersMu.Unlock()
+			if !walkablePos {
+				t.Fatalf("authored group not on walkable tile: %d,%d", e.X, e.Y)
 			}
 		}
 	}
 	if !found {
 		t.Fatalf("authored group missing from readback: %+v", rows)
 	}
-
-	// the first friendly placement took the merchant dot
-	if s.state.npcDot.Name != "ashfen peddler" {
-		t.Fatalf("merchant not placed: %+v", s.state.npcDot)
+	liveEnemy := liveEnemyByName(t, s, "black choir")
+	if liveEnemy.ObjID != 11 {
+		t.Fatalf("authored enemy linkage wrong: ObjID=%d want 11", liveEnemy.ObjID)
 	}
-	if s.state.npcDot.X < 0 || !walkable(s.state.tiles, s.state.npcDot.X, s.state.npcDot.Y) {
-		t.Fatalf("merchant not on a walkable tile: %+v", s.state.npcDot)
+
+	// the authored terrain edit replayed onto the grid.
+	s.playersMu.Lock()
+	editGlyph := s.state.tileAt(2, 2)
+	npcDot := s.state.npcDot
+	ww, wh := s.state.ww, s.state.wh
+	s.playersMu.Unlock()
+	if editGlyph != 'T' {
+		t.Fatalf("authored terrain edit not replayed at 2,2: %q", string(editGlyph))
+	}
+
+	// the first friendly placement took the merchant dot and row linkage.
+	if npcDot.Name != "ashfen peddler" || npcDot.ObjID != 12 {
+		t.Fatalf("merchant not placed/linked: %+v", npcDot)
+	}
+	if npcDot.X < 0 || npcDot.Y < 0 || npcDot.X >= ww || npcDot.Y >= wh ||
+		!walkable(s.state.tiles, npcDot.X, npcDot.Y) {
+		t.Fatalf("merchant not on a walkable tile: %+v", npcDot)
+	}
+
+	// authored rows all replayed and read back.
+	objs := s.Objects()
+	if len(objs) != 3 {
+		t.Fatalf("replayed objects = %d, want 3: %+v", len(objs), objs)
+	}
+	var objIDs []int64
+	for _, o := range objs {
+		objIDs = append(objIDs, o.ID)
+	}
+	if !reflect.DeepEqual(objIDs, []int64{11, 12, 13}) {
+		t.Fatalf("replayed object ids = %v, want [11 12 13]", objIDs)
 	}
 
 	// summary agrees
 	sum := s.WorldSummary("")
-	if sum.MerchantX != s.state.npcDot.X || sum.EnemyCount < 1 {
+	if sum.MerchantX != npcDot.X || sum.EnemyCount != 1 || !hasEnemyNamed(sum, "black choir") {
 		t.Fatalf("summary mismatch: %+v", sum)
 	}
 }
@@ -74,27 +131,33 @@ func hasEnemyNamed(sum WorldSummary, name string) bool {
 }
 
 func TestPersistedSpawnNeverWater(t *testing.T) {
-	// a rescued row that THOUGHT the spawn was walkable may be stale —
-	// the chunk plane's look differs from the old finite generator's
-	spec := WorldSpec{Name: "wet gate", Seed: 990099, WW: WorldW, WH: WorldH}
-	s := NewServerWorld(spec)
-	// find SOME water on the plane; pin the record's spawn there
-	wx, wy := -1, -1
-	for y := 0; y < s.state.wh && wx < 0; y++ {
-		for x := 0; x < s.state.ww && wx < 0; x++ {
-			if !s.state.walkableAt(x, y) {
-				wx, wy = x, y
-			}
-		}
+	// A persisted record whose spawn tile is water after replay (a stale
+	// rescued coordinate, or an edit row painting the tile) must fall
+	// back to a walkable spawn instead of booting in the lake.
+	const wx, wy = 1, 1
+	s := NewServerWorld(WorldSpec{
+		Name: "wet gate", Seed: testWorldSeed, WW: WorldW, WH: WorldH,
+		SpawnX: wx, SpawnY: wy,
+		Objects: []storage.WorldObject{{
+			ID: 1, Kind: storage.ObjectEdit, Name: "lake",
+			Tiles: json.RawMessage(`[{"x":1,"y":1,"g":" "}]`),
+		}},
+	})
+	s.playersMu.Lock()
+	tile := s.state.tileAt(wx, wy)
+	spawnX, spawnY := s.state.spawnX, s.state.spawnY
+	walkableSpawn := s.state.walkableAt(spawnX, spawnY)
+	inRect := s.state.inRect(spawnX, spawnY)
+	s.playersMu.Unlock()
+	if tile != tileWater {
+		t.Fatalf("fixture edit did not paint water at (%d,%d): %q", wx, wy, string(tile))
 	}
-	if wx < 0 {
-		t.Skip("seed's boot rect has no water")
+	if !walkableSpawn || !inRect {
+		t.Fatalf("boot spawned in water/off-rect at %d,%d (walkable=%v inRect=%v)",
+			spawnX, spawnY, walkableSpawn, inRect)
 	}
-	wc := WorldSpec{Name: "wet gate", Seed: spec.Seed, WW: spec.WW, WH: spec.WH,
-		SpawnX: wx, SpawnY: wy}
-	s2 := NewServerWorld(wc)
-	if !s2.state.walkableAt(s2.state.spawnX, s2.state.spawnY) {
-		t.Fatalf("boot spawned in water at %d,%d", s2.state.spawnX, s2.state.spawnY)
+	if spawnX == wx && spawnY == wy {
+		t.Fatalf("boot kept the water spawn coordinate (%d,%d)", spawnX, spawnY)
 	}
 }
 
@@ -106,10 +169,12 @@ func TestResizeKeepsPersistedContent(t *testing.T) {
 		WH:   WorldH,
 		Objects: []storage.WorldObject{
 			{
-				Kind:  storage.ObjectEnemyGroup,
-				Name:  "held group",
-				HomeX: 4,
-				HomeY: 2,
+				ID:      41,
+				Kind:    storage.ObjectEnemyGroup,
+				Name:    "held group",
+				HomeX:   4,
+				HomeY:   2,
+				Payload: json.RawMessage(`{"count":2,"level":1}`),
 			},
 		},
 	}
@@ -118,26 +183,45 @@ func TestResizeKeepsPersistedContent(t *testing.T) {
 	if !hasEnemyNamed(sum, "held group") {
 		t.Fatal("authored group should be present at boot")
 	}
+	if e := liveEnemyByName(t, s, "held group"); e.Count != 2 || e.Level != 1 || e.ObjID != 41 {
+		t.Fatalf("authored group linkage/stats wrong at boot: %+v", e)
+	}
 	vBefore := sum.Version
 
-	// resize to a bigger board: content must come back, same name
+	// resize to a bigger board: content must come back, same name/row id.
 	s.Resize("fp", WorldW+10, WorldH+4)
 	sum = s.WorldSummary("")
 	if !hasEnemyNamed(sum, "held group") {
 		t.Fatal("authored group must survive resize replay")
 	}
-	if sum.W == 40 || sum.H == 12 {
-		t.Fatalf("world did not resize: %+v", sum)
+	if sum.W == WorldW || sum.H == WorldH {
+		t.Fatalf("world did not grow: %+v", sum)
 	}
+	if e := liveEnemyByName(t, s, "held group"); e.ObjID != 41 || e.Count != 2 || e.Level != 1 {
+		t.Fatalf("authored group linkage/stats drifted after growth: %+v", e)
+	}
+	if sum.Version <= vBefore {
+		t.Fatal("growth must bump the render version")
+	}
+	afterGrow := sum
 
-	// a second resize keeps it as well (seed replay is idempotent)
+	// A second resize requesting a smaller board is a no-op (the world
+	// only grows): dims/version/content stay exactly as after the growth.
 	s.Resize("fp", WorldW-8, WorldH-2)
 	sum = s.WorldSummary("")
+	if sum.W != afterGrow.W || sum.H != afterGrow.H {
+		t.Fatalf("shrink-nop resize changed dims: %dx%d -> %dx%d",
+			afterGrow.W, afterGrow.H, sum.W, sum.H)
+	}
+	if sum.Version != afterGrow.Version {
+		t.Fatalf("shrink-noop resize bumped version: %d -> %d",
+			afterGrow.Version, sum.Version)
+	}
 	if !hasEnemyNamed(sum, "held group") {
 		t.Fatal("authored group must survive repeated resizes")
 	}
-	if sum.Version <= vBefore {
-		t.Fatal("resize must bump the render version")
+	if e := liveEnemyByName(t, s, "held group"); e.ObjID != 41 {
+		t.Fatalf("authored group row linkage lost after shrink-noop: %+v", e)
 	}
 }
 
@@ -230,9 +314,19 @@ func TestReplayDuringFightPreservesLiveEnemyIDs(t *testing.T) {
 	if openCount != 0 || hadFight {
 		t.Fatalf("removal replay left stale fights: %+v", s.state.fights)
 	}
+	if len(s.Enemies()) != 0 {
+		t.Fatalf("removed authored enemy survived replay: %+v", s.Enemies())
+	}
+	if len(s.Objects()) != 0 {
+		t.Fatalf("removed authored row survived: %+v", s.Objects())
+	}
 	after := s.Command("fp", "attack", 0)
 	if after.Fight != nil || len(after.Events) == 0 {
 		t.Fatalf("attack after removal replay: fight=%+v events=%v", after.Fight, after.Events)
+	}
+	if joined := strings.Join(after.Events, "\n"); !strings.Contains(joined, "nothing hostile") &&
+		!strings.Contains(joined, "gone") {
+		t.Fatalf("attack after removal event unexpected: %v", after.Events)
 	}
 }
 
@@ -270,7 +364,63 @@ func TestReplayVillageGateSurvivesTerrainEdit(t *testing.T) {
 			if tid := s.townAt(15, 5); tid != 10 {
 				t.Fatalf("gate tile does not resolve to town 10: got %d", tid)
 			}
+			if len(s.Objects()) != 2 {
+				t.Fatalf("replayed objects = %d, want village+edit: %+v", len(s.Objects()), s.Objects())
+			}
+			if _, ok := s.townRows[10]; !ok {
+				t.Fatalf("village row not registered in townRows: %+v", s.townRows)
+			}
+			tc := s.townOrBuild(10)
+			if tc == nil || tc.Name != "gatehold" {
+				t.Fatalf("replayed village did not build: %+v", tc)
+			}
 		})
+	}
+}
+
+func TestReplayOrderDeterministicAcrossRepeats(t *testing.T) {
+	spec := WorldSpec{
+		Name: "deterministic replay", Seed: testWorldSeed, WW: WorldW, WH: WorldH,
+		Objects: []storage.WorldObject{
+			{ID: 21, Kind: storage.ObjectEdit, Name: "road", Tiles: json.RawMessage(`[{"x":5,"y":5,"g":"T"},{"x":6,"y":5,"g":"."}]`)},
+			{ID: 22, Kind: storage.ObjectVillage, Name: "orderhold", HomeX: 7, HomeY: 5, Radius: 4},
+			{ID: 23, Kind: storage.ObjectEnemyGroup, Name: "order band", HomeX: 9, HomeY: 5, Payload: json.RawMessage(`{"count":2,"level":2}`)},
+		},
+	}
+	var baseTiles []string
+	var baseObjects []ObjectSummary
+	var baseEnemies []EnemySummary
+	var baseTown storage.WorldObject
+	for run := 0; run < 5; run++ {
+		s := NewServerWorld(spec)
+		s.playersMu.Lock()
+		tiles := append([]string(nil), s.state.tiles...)
+		townRow := s.townRows[22]
+		s.playersMu.Unlock()
+		objs := s.Objects()
+		enemies := s.Enemies()
+		sort.Slice(enemies, func(i, j int) bool {
+			if enemies[i].Name != enemies[j].Name {
+				return enemies[i].Name < enemies[j].Name
+			}
+			return enemies[i].ID < enemies[j].ID
+		})
+		if run == 0 {
+			baseTiles, baseObjects, baseEnemies, baseTown = tiles, objs, enemies, townRow
+			continue
+		}
+		if !reflect.DeepEqual(tiles, baseTiles) {
+			t.Fatalf("run %d terrain differs across identical replays", run)
+		}
+		if !reflect.DeepEqual(objs, baseObjects) {
+			t.Fatalf("run %d object readback differs: %+v vs %+v", run, objs, baseObjects)
+		}
+		if !reflect.DeepEqual(enemies, baseEnemies) {
+			t.Fatalf("run %d enemies differ: %+v vs %+v", run, enemies, baseEnemies)
+		}
+		if !reflect.DeepEqual(townRow, baseTown) {
+			t.Fatalf("run %d town row differs: %+v vs %+v", run, townRow, baseTown)
+		}
 	}
 }
 
@@ -287,6 +437,10 @@ func TestReplayPreservesNegativeAnchorAndTerrainEdit(t *testing.T) {
 			{
 				ID: 32, Kind: storage.ObjectEnemyGroup, Name: "negative band",
 				HomeX: -2, HomeY: -3, Payload: json.RawMessage(`{"count":1,"level":1}`),
+			},
+			{
+				ID: 33, Kind: storage.ObjectEnemyGroup, Name: "positive band",
+				HomeX: 6, HomeY: 4, Payload: json.RawMessage(`{"count":1,"level":1}`),
 			},
 		},
 	})
@@ -317,28 +471,42 @@ func TestReplayPreservesNegativeAnchorAndTerrainEdit(t *testing.T) {
 	if !found {
 		t.Fatal("negative authored enemy group missing from replay")
 	}
+	if e := liveEnemyByName(t, s, "negative band"); e.X != -2 || e.Y != -3 || e.ObjID != 32 {
+		t.Fatalf("negative authored linkage/anchor wrong: %+v", e)
+	}
+	if e := liveEnemyByName(t, s, "positive band"); e.ObjID != 33 || e.Count != 1 || e.Level != 1 {
+		t.Fatalf("positive authored enemy lost/wrong: %+v", e)
+	}
 }
 
 func TestPersistedDimsClampedSafely(t *testing.T) {
 	cases := []struct {
-		name   string
-		ww, wh int
+		name         string
+		ww, wh       int
+		wantW, wantH int
 	}{
-		{name: "zero", ww: 0, wh: 0},
-		{name: "negative", ww: -50, wh: -20},
-		{name: "oversized", ww: MaxW + 50, wh: MaxH + 50},
+		{name: "zero", ww: 0, wh: 0, wantW: MinW, wantH: MinH},
+		{name: "negative", ww: -50, wh: -20, wantW: MinW, wantH: MinH},
+		{name: "tiny_positive", ww: 1, wh: 1, wantW: MinW, wantH: MinH},
+		{name: "oversized", ww: MaxW + 50, wh: MaxH + 50, wantW: MaxW, wantH: MaxH},
+		{name: "huge", ww: 1 << 30, wh: 1 << 30, wantW: MaxW, wantH: MaxH},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewServerWorld(WorldSpec{
-				Name: "dim " + tc.name, Seed: 20260909, WW: tc.ww, WH: tc.wh,
+				Name: "dim " + tc.name, Seed: testWorldSeed, WW: tc.ww, WH: tc.wh,
 			})
 			w := s.state
-			if w.ww < MinW || w.ww > MaxW || w.wh < MinH || w.wh > MaxH {
-				t.Fatalf("dims not clamped: got %dx%d", w.ww, w.wh)
+			if w.ww != tc.wantW || w.wh != tc.wantH {
+				t.Fatalf("dims = %dx%d, want clamped %dx%d", w.ww, w.wh, tc.wantW, tc.wantH)
 			}
 			if len(w.tiles) != w.wh {
 				t.Fatalf("tile rows mismatch: %d rows for height %d", len(w.tiles), w.wh)
+			}
+			for y, row := range w.tiles {
+				if got := len([]rune(row)); got != w.ww {
+					t.Fatalf("row %d width = %d, want %d", y, got, w.ww)
+				}
 			}
 			if !w.walkableAt(w.spawnX, w.spawnY) {
 				t.Fatalf("spawn not walkable after dim clamp: (%d,%d)", w.spawnX, w.spawnY)

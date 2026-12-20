@@ -77,6 +77,17 @@ func TestPlaceObjectPersistsAndApplies(t *testing.T) {
 	if fs.rows[obj.ID].Name != "unshriven band" || fs.rows[obj.ID].WorldID != 7 {
 		t.Fatalf("row not persisted: %+v", fs.rows[obj.ID])
 	}
+	var placedPayload struct {
+		Count int `json:"count"`
+		Level int `json:"level"`
+	}
+	if err := json.Unmarshal(fs.rows[obj.ID].Payload, &placedPayload); err != nil {
+		t.Fatalf("placed payload not persisted as valid JSON: %v (raw=%s)", err, fs.rows[obj.ID].Payload)
+	}
+	if placedPayload.Count != 3 || placedPayload.Level != 2 {
+		t.Fatalf("placed payload content = %+v, want count=3 level=2 (raw=%s)",
+			placedPayload, fs.rows[obj.ID].Payload)
+	}
 	found := false
 	for _, e := range s.Enemies() {
 		if e.Name == "unshriven band" && e.Count == 3 && e.Level == 2 {
@@ -149,8 +160,16 @@ func TestUpdateAndRemoveObject(t *testing.T) {
 	if !hasGroupWithStats(s, "held choir", 5, 4) {
 		t.Fatalf("updated stats not live: %+v", s.Enemies())
 	}
-	if fs.rows[obj.ID].Payload == nil || json.RawMessage(fmt.Sprint(fs.rows[obj.ID].Payload)) == nil {
-		t.Fatalf("payload not persisted")
+	var updatedPayload struct {
+		Count int `json:"count"`
+		Level int `json:"level"`
+	}
+	if err := json.Unmarshal(fs.rows[obj.ID].Payload, &updatedPayload); err != nil {
+		t.Fatalf("updated payload not persisted as valid JSON: %v (raw=%s)", err, fs.rows[obj.ID].Payload)
+	}
+	if updatedPayload.Count != 5 || updatedPayload.Level != 4 {
+		t.Fatalf("updated payload content = %+v, want count=5 level=4 (raw=%s)",
+			updatedPayload, fs.rows[obj.ID].Payload)
 	}
 
 	// remove: live dot AND authored row drop together
@@ -196,29 +215,64 @@ func TestPlaceRejectsBadSpecs(t *testing.T) {
 	if _, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectMerchant, Name: "x", X: &off, Y: &off}); err == nil {
 		t.Fatal("out-of-bounds anchor must be rejected")
 	}
-	// water tile rejected: find one
-	wx, wy := waterTile(s.state)
-	if wx < 0 {
-		t.Skip("seed has no water")
-	}
+	// water anchor rejected against a deterministic fixture tile (water
+	// is the blank space glyph, not '~').
+	s.DebugFlattenWorld()
+	sum := s.WorldSummary("")
+	wx, wy := sum.SpawnX+1, sum.SpawnY
+	s.playersMu.Lock()
+	s.state.setTileAbsolute(wx, wy, tileWater)
+	s.playersMu.Unlock()
 	if _, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectMerchant, Name: "x", X: &wx, Y: &wy}); err == nil {
 		t.Fatal("water anchor must be rejected")
+	} else if !strings.Contains(err.Error(), "walkable") {
+		t.Fatalf("water anchor rejection should explain walkability: %v", err)
+	}
+	// the same anchor works once the fixture tile is dry land.
+	s.playersMu.Lock()
+	s.state.setTileAbsolute(wx, wy, tileField)
+	s.playersMu.Unlock()
+	if _, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectMerchant, Name: "dry peddler", X: &wx, Y: &wy}); err != nil {
+		t.Fatalf("dry anchor rejected: %v", err)
 	}
 }
 
 func TestSeedFlowStaysMemoryOnly(t *testing.T) {
-	// classic seed-env server (no loaded spec): tool verbs stay live-only
-	s := NewServer()
-	s.wstore = newFakeStore(0) // attached with no persisted world
-	obj, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectEnemyGroup, Name: "transient"})
+	// classic seed-env server (no loaded spec, no WorldStore attached):
+	// tool verbs stay live-only with negative ephemeral ids.
+	s := newTestServer(t)
+	if s.loaded != nil {
+		t.Fatal("seed-flow server must start without a loaded spec")
+	}
+	if s.wstore != nil {
+		t.Fatal("memory-mode fixture unexpectedly has a WorldStore")
+	}
+	obj, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectEnemyGroup, Name: "transient",
+		Data: json.RawMessage(`{"count":2,"level":1}`)})
 	if err != nil {
 		t.Fatalf("memory-mode placement failed: %v", err)
 	}
-	if obj.ID == 0 {
-		t.Fatal("expected an ephemeral readback id")
+	if obj.ID >= 0 {
+		t.Fatalf("memory-mode placement must use a negative ephemeral id, got %d", obj.ID)
+	}
+	obj2, err := s.PlaceObject(ObjectSpec{Kind: storage.ObjectMerchant, Name: "second transient"})
+	if err != nil {
+		t.Fatalf("second memory-mode placement failed: %v", err)
+	}
+	if obj2.ID >= 0 || obj2.ID == obj.ID {
+		t.Fatalf("memory-mode ids not unique ephemeral negatives: %d / %d", obj.ID, obj2.ID)
 	}
 	if s.loaded != nil {
 		t.Fatal("seed-flow server must not gain a loaded spec")
+	}
+	if s.wstore != nil {
+		t.Fatal("memory-mode placement attached a store")
+	}
+	if len(s.Objects()) != 2 {
+		t.Fatalf("memory-mode placements not listed: %+v", s.Objects())
+	}
+	if !hasGroupWithStats(s, "transient", 2, 1) {
+		t.Fatalf("memory-mode enemy not live: %+v", s.Enemies())
 	}
 }
 
@@ -236,17 +290,6 @@ func hasGroupWithStats(s *Server, name string, count, level int) bool {
 		}
 	}
 	return false
-}
-
-func waterTile(w *worldState) (int, int) {
-	for y, row := range w.tiles {
-		for x, ch := range row {
-			if ch == '~' {
-				return x, y
-			}
-		}
-	}
-	return -1, -1
 }
 
 // --- WP-06 lifecycle regressions ---------------------------------------------
@@ -521,7 +564,7 @@ func TestUpdateObjectDuringFightNoStaleEnemyID(t *testing.T) {
 				fs := newFakeStore(31)
 				s = fs.startWorld(t, 31)
 			} else {
-				s = NewServer()
+				s = newTestServer(t)
 			}
 			s.DebugFlattenWorld()
 			s.Join("fp", "guest")
@@ -601,6 +644,75 @@ func TestUpdateObjectDuringFightNoStaleEnemyID(t *testing.T) {
 				if !live {
 					t.Fatalf("returned fight points at missing enemy: %+v", act.Fight)
 				}
+			}
+		})
+	}
+}
+
+// WP-06 regression: removing an authored enemy row while a player is
+// fighting it clears the live enemy and the stale fight in both memory
+// and persisted-replay modes.
+func TestRemoveObjectEnemyDuringFightClearsFight(t *testing.T) {
+	for _, loaded := range []bool{false, true} {
+		name := "memory"
+		if loaded {
+			name = "persisted"
+		}
+		t.Run(name, func(t *testing.T) {
+			var s *Server
+			var fs *fakeStore
+			if loaded {
+				fs = newFakeStore(33)
+				s = fs.startWorld(t, 33)
+			} else {
+				s = newTestServer(t)
+			}
+			s.DebugFlattenWorld()
+			s.Join("fp", "guest")
+			sum := s.WorldSummary("")
+			ex, ey := sum.SpawnX+2, sum.SpawnY
+			obj, err := s.PlaceObject(ObjectSpec{
+				Kind: storage.ObjectEnemyGroup, Name: "removed choir",
+				X: &ex, Y: &ey, Data: json.RawMessage(`{"count":2,"level":1}`),
+			})
+			gave(t, err, "place enemy for removal fight")
+			s.playersMu.Lock()
+			s.players["fp"].X, s.players["fp"].Y = ex-1, ey
+			s.playersMu.Unlock()
+			if _, ok := s.Move("fp", 1, 0); !ok {
+				t.Fatal("move onto enemy failed")
+			}
+			before := s.Command("fp", "noop", 0)
+			if before.Fight == nil || before.Fight.Name != "removed choir" {
+				t.Fatalf("fight did not open against placed enemy: %+v", before.Fight)
+			}
+
+			if err := s.RemoveObject(obj.ID); err != nil {
+				t.Fatalf("RemoveObject enemy during fight: %v", err)
+			}
+			s.playersMu.Lock()
+			_, open := s.state.fights["fp"]
+			live := len(s.state.enemies)
+			s.playersMu.Unlock()
+			if open || live != 0 {
+				t.Fatalf("removal left stale fight/enemy: open=%v enemies=%d", open, live)
+			}
+			if got := len(s.Enemies()); got != 0 {
+				t.Fatalf("removed enemy still listed: %+v", s.Enemies())
+			}
+			if loaded && fs.has(obj.ID) {
+				t.Fatalf("removal left persisted enemy row: %+v", fs.rows)
+			}
+			if len(s.Objects()) != 0 {
+				t.Fatalf("removal left authored listing: %+v", s.Objects())
+			}
+			after := s.Command("fp", "attack", 0)
+			if after.Fight != nil || len(after.Events) == 0 {
+				t.Fatalf("attack after enemy removal: fight=%+v events=%v", after.Fight, after.Events)
+			}
+			if joined := strings.Join(after.Events, "\n"); !strings.Contains(joined, "nothing hostile") &&
+				!strings.Contains(joined, "gone") {
+				t.Fatalf("unexpected post-removal attack event: %v", after.Events)
 			}
 		})
 	}

@@ -114,7 +114,7 @@ func TestValidDisplayName(t *testing.T) {
 }
 
 func TestAnnounceSanitizeAndCap(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.Join("fp", "guest")
 
@@ -177,7 +177,7 @@ func TestAnnounceSanitizeAndCap(t *testing.T) {
 }
 
 func TestNameValidationOnSpawnAndPlace(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 
 	badNames := []string{
@@ -240,7 +240,7 @@ func TestNameValidationOnSpawnAndPlace(t *testing.T) {
 }
 
 func TestNameValidationTerrainEditAndVillageData(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 
 	// terrain edit labels and glyphs

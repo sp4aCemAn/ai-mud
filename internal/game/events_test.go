@@ -6,21 +6,30 @@ import (
 )
 
 func TestSpawnEnemyGroupRejectsGarbage(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
+	s.DebugFlattenWorld()
 
 	_, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{Name: "", Count: 2, Level: 1})
 	if err == nil || err.Error() != "name required" {
 		t.Fatalf("empty name should fail with 'name required', got %v", err)
 	}
 
-	_, err = s.SpawnEnemyGroup(SpawnEnemyGroupSpec{Name: "x", Count: 0, Level: 1})
-	if err == nil {
-		t.Fatal("count 0 must fail")
-	}
-
-	_, err = s.SpawnEnemyGroup(SpawnEnemyGroupSpec{Name: "x", Count: 99, Level: 1})
-	if err == nil {
-		t.Fatal("count 99 must fail")
+	for _, tc := range []struct {
+		name  string
+		spec  SpawnEnemyGroupSpec
+		field string
+	}{
+		{"count_zero", SpawnEnemyGroupSpec{Name: "x", Count: 0, Level: 1}, "count"},
+		{"count_negative", SpawnEnemyGroupSpec{Name: "x", Count: -2, Level: 1}, "count"},
+		{"count_over", SpawnEnemyGroupSpec{Name: "x", Count: 13, Level: 1}, "count"},
+		{"level_zero", SpawnEnemyGroupSpec{Name: "x", Count: 1, Level: 0}, "level"},
+		{"level_over", SpawnEnemyGroupSpec{Name: "x", Count: 1, Level: 100}, "level"},
+	} {
+		if _, err := s.SpawnEnemyGroup(tc.spec); err == nil {
+			t.Fatalf("%s: %+v must fail", tc.name, tc.spec)
+		} else if !strings.Contains(err.Error(), tc.field) {
+			t.Fatalf("%s: error should mention %s, got %v", tc.name, tc.field, err)
+		}
 	}
 
 	if _, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{
@@ -32,10 +41,23 @@ func TestSpawnEnemyGroupRejectsGarbage(t *testing.T) {
 	if err == nil {
 		t.Fatal("out-of-world anchor must fail")
 	}
+
+	// Inclusive upper boundaries are valid and clamp/derive stats.
+	edge, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{Name: "boundary band", Count: 12, Level: 99})
+	if err != nil {
+		t.Fatalf("count=12 level=99 boundary spawn rejected: %v", err)
+	}
+	if edge.Count != 12 || edge.Level != 99 {
+		t.Fatalf("boundary spec not honored: %+v", edge)
+	}
+	wantMax := 5*edge.Count + 2*edge.Level
+	if edge.MaxHP != wantMax || edge.HP < wantMax/2 || edge.HP > wantMax {
+		t.Fatalf("boundary HP out of derived bounds [%d,%d]: %+v", wantMax/2, wantMax, edge)
+	}
 }
 
 func TestSpawnEnemyGroupAnchoredAndRandom(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	s.DebugFlattenWorld() // empty walkable field, deterministic
 
 	e, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{Name: "black choir", Count: 2, Level: 1, X: intPtr(3), Y: intPtr(7)})
@@ -48,18 +70,33 @@ func TestSpawnEnemyGroupAnchoredAndRandom(t *testing.T) {
 	if e.Count != 2 || e.Level != 1 {
 		t.Fatalf("spec not honored: %+v", e)
 	}
-	if e.HP <= 0 || e.MaxHP <= 0 {
-		t.Fatalf("hp not derived: %d/%d", e.HP, e.MaxHP)
+	wantMax := 5*2 + 2*1
+	if e.MaxHP != wantMax || e.HP <= 0 || e.HP < wantMax/2 || e.HP > wantMax {
+		t.Fatalf("anchored HP bounds wrong (max=%d): %+v", wantMax, e)
 	}
 
-	// random spawn lands somewhere in-bounds with sane stats
-	rest, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{Name: "rust hounds", Count: 4, Level: 3, X: intPtr(0), Y: intPtr(0)})
+	// nil anchors take the real random branch: in-bounds, walkable, not
+	// stacked on the anchored group, and with derived HP bounds.
+	rest, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{Name: "rust hounds", Count: 4, Level: 3})
 	if err != nil {
 		t.Fatalf("random spawn: %v", err)
 	}
 	w := s.state
 	if rest.X < 0 || rest.Y < 0 || rest.X >= w.ww || rest.Y >= w.wh {
 		t.Fatalf("random spawn out of world: %d,%d", rest.X, rest.Y)
+	}
+	if rest.X == e.X && rest.Y == e.Y {
+		t.Fatalf("random spawn stacked on anchored group at (%d,%d)", rest.X, rest.Y)
+	}
+	if !w.walkableAt(rest.X, rest.Y) {
+		t.Fatalf("random spawn landed in water at %d,%d", rest.X, rest.Y)
+	}
+	if rest.Count != 4 || rest.Level != 3 {
+		t.Fatalf("random spec not honored: %+v", rest)
+	}
+	wantRestMax := 5*4 + 2*3
+	if rest.MaxHP != wantRestMax || rest.HP <= 0 || rest.HP < wantRestMax/2 || rest.HP > wantRestMax {
+		t.Fatalf("random HP bounds wrong (max=%d): %+v", wantRestMax, rest)
 	}
 
 	// the readback sees both
@@ -86,35 +123,59 @@ func TestSpawnEnemyGroupAnchoredAndRandom(t *testing.T) {
 	}
 }
 
-func TestSpawnRejectsAndAcceptsWaterAwareAnchor(t *testing.T) {
-	s := NewServer()
-	// real terrain: find a water tile and try to anchor there
-	w := s.state
-	var wx, wy int
-	found := false
-	for y := 0; y < w.wh && !found; y++ {
-		for x := 0; x < w.ww && !found; x++ {
-			if !walkable(w.tiles, x, y) {
-				wx, wy, found = x, y, true
-			}
-		}
-	}
-	if !found {
-		t.Skip("terrain has no water tile to test with")
-	}
-	if _, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{Name: "wet ghouls", Count: 1, Level: 1, X: intPtr(wx), Y: intPtr(wy)}); err == nil {
+func TestSpawnRejectsWaterAnchorAndAcceptsDryReplacement(t *testing.T) {
+	s := newTestServer(t)
+	s.DebugFlattenWorld()
+	sum := s.WorldSummary("")
+	wx, wy := sum.SpawnX+1, sum.SpawnY
+	s.playersMu.Lock()
+	s.state.setTileAbsolute(wx, wy, tileWater)
+	s.playersMu.Unlock()
+
+	if _, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{
+		Name: "wet ghouls", Count: 1, Level: 1, X: &wx, Y: &wy,
+	}); err == nil {
 		t.Fatal("water anchor must be rejected")
+	} else if !strings.Contains(err.Error(), "walkable") {
+		t.Fatalf("water anchor rejection should name walkability: %v", err)
+	}
+
+	s.playersMu.Lock()
+	s.state.setTileAbsolute(wx, wy, tileField)
+	s.playersMu.Unlock()
+	dry, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{
+		Name: "dry ghouls", Count: 1, Level: 1, X: &wx, Y: &wy,
+	})
+	if err != nil {
+		t.Fatalf("dry anchor rejected: %v", err)
+	}
+	if dry.X != wx || dry.Y != wy {
+		t.Fatalf("dry anchor placed at (%d,%d), want (%d,%d)", dry.X, dry.Y, wx, wy)
 	}
 }
 
 func TestAnnounceAndWorldSummary(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	sum := s.WorldSummary("")
-	if sum.W == 0 || sum.H == 0 || sum.EnemyCount == 0 {
-		t.Fatalf("summary should see a populated world: %+v", sum)
+	if sum.W != WorldW || sum.H != WorldH {
+		t.Fatalf("summary dims = %dx%d, want %dx%d", sum.W, sum.H, WorldW, WorldH)
 	}
-	if sum.MerchantX < 0 {
-		t.Fatalf("merchant dot missing: %+v", sum.MerchantY)
+	if sum.EnemyCount == 0 || len(sum.EnemyNames) != sum.EnemyCount {
+		t.Fatalf("summary should see default enemy groups: %+v", sum)
+	}
+	for _, name := range sum.EnemyNames {
+		if name == "" {
+			t.Fatalf("summary enemy with empty name: %+v", sum.EnemyNames)
+		}
+	}
+	if sum.MerchantX < 0 || sum.MerchantY < 0 {
+		t.Fatalf("merchant dot missing: %+v", sum)
+	}
+	s.playersMu.Lock()
+	walkableMerchant := s.state.walkableAt(sum.MerchantX, sum.MerchantY)
+	s.playersMu.Unlock()
+	if !walkableMerchant {
+		t.Fatalf("merchant dot not on walkable terrain: (%d,%d)", sum.MerchantX, sum.MerchantY)
 	}
 	s.Announce("") // no-op, must not panic
 }
@@ -124,7 +185,7 @@ func intPtr(n int) *int { return &n }
 // --- WP-06 fight lifecycle ----------------------------------------------------
 
 func TestDespawnEnemyDuringFightClearsFight(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	s.DebugFlattenWorld()
 	s.Join("fp", "guest")
 	sum := s.WorldSummary("")

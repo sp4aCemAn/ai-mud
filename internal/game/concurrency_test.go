@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -231,7 +232,7 @@ func waitCondition(t *testing.T, what string, d time.Duration, cond func() bool)
 		if time.Now().After(deadline) {
 			t.Fatalf("%s: condition not met within %s", what, d)
 		}
-		time.Sleep(2 * time.Millisecond)
+		runtime.Gosched()
 	}
 }
 
@@ -642,7 +643,7 @@ func TestNarrHidesStoreReplacementWhileRefreshInFlight(t *testing.T) {
 // --- Broadcast / session locking ---------------------------------------------
 
 func TestBroadcastBlockedWriterDoesNotBlockAttachDetach(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	slow := &testSession{
@@ -679,7 +680,7 @@ func TestBroadcastBlockedWriterDoesNotBlockAttachDetach(t *testing.T) {
 }
 
 func TestDetachKeepsNewerSessionWithSameID(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	oldSess := &testSession{id: "dup"}
 	newSess := &testSession{id: "dup"}
 	s.Attach(oldSess)

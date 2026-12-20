@@ -13,7 +13,7 @@ import (
 // could later pay out (e.g. after respawn), and must receive a clean
 // event instead of a panic.
 func TestSharedEnemyKillRewardsOnce(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.playersMu.Lock()
 	s.state.rnd = rand.New(rand.NewSource(7))
@@ -60,9 +60,13 @@ func TestSharedEnemyKillRewardsOnce(t *testing.T) {
 	if kill.Fight != nil {
 		t.Fatalf("killer's fight should end on the kill: %+v", kill.Fight)
 	}
-	if kill.Player.Coins <= beforeCoinsA || kill.Player.XP <= beforeXPA {
-		t.Fatalf("killer did not receive kill rewards: coins %d→%d xp %d→%d",
-			beforeCoinsA, kill.Player.Coins, beforeXPA, kill.Player.XP)
+	// Seed 7 deterministic rolls: kill coins = Intn(8)=6 + 3 + 3*2 = 15,
+	// kill xp = 5+6*2 = 17, quest reward = 20 coins / 30 xp.
+	if kill.Player.Coins != beforeCoinsA+15+20 {
+		t.Fatalf("killer coins = %d, want %d", kill.Player.Coins, beforeCoinsA+15+20)
+	}
+	if kill.Player.XP != beforeXPA+17+30 {
+		t.Fatalf("killer xp = %d, want %d", kill.Player.XP, beforeXPA+17+30)
 	}
 	if len(kill.Quests) != 1 || !kill.Quests[0].Done {
 		t.Fatalf("killer quest should complete once: %+v", kill.Quests)
@@ -107,7 +111,7 @@ func TestSharedEnemyKillRewardsOnce(t *testing.T) {
 // case: a fight pointing at an already-dead enemy ends cleanly without
 // any reward or panic.
 func TestStaleDeadEnemyFightPaysNoReward(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.playersMu.Lock()
 	s.state.rnd = rand.New(rand.NewSource(11))
@@ -147,7 +151,7 @@ func TestStaleDeadEnemyFightPaysNoReward(t *testing.T) {
 // TestOpenFightIgnoresMissingOrDeadEnemy ensures a vanished/dead target
 // never creates a nil-deref or stale duel record.
 func TestOpenFightIgnoresMissingOrDeadEnemy(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.Join("fp", "guest")
 

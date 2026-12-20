@@ -6,23 +6,25 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
 
-// TestTerrainEverythingReachable generates worlds repeatedly and
-// asserts every dot lies in the same connected region as spawn — the
-// no-dead-ends guarantee.
+// TestTerrainEverythingReachable generates deterministic worlds with a
+// spread of fixed seeds and asserts every dot lies in the same connected
+// region as spawn — the no-dead-ends guarantee.
 func TestTerrainEverythingReachable(t *testing.T) {
 	for run := 0; run < 30; run++ {
-		s := NewServer()
+		seed := testWorldSeed + int64(run)*7919
+		s := newSeedServer(seed)
 		w := s.state
 
 		if !walkable(w.tiles, w.spawnX, w.spawnY) {
-			t.Fatalf("spawn (%d,%d) is not walkable", w.spawnX, w.spawnY)
+			t.Fatalf("seed %d: spawn (%d,%d) is not walkable", seed, w.spawnX, w.spawnY)
 		}
 		if !walkable(w.tiles, w.npcDot.X, w.npcDot.Y) {
-			t.Fatalf("merchant at (%d,%d) is in the lake", w.npcDot.X, w.npcDot.Y)
+			t.Fatalf("seed %d: merchant at (%d,%d) is in the lake", seed, w.npcDot.X, w.npcDot.Y)
 		}
 
 		// flood fill from spawn over the full snapshot's dots
@@ -41,122 +43,219 @@ func TestTerrainEverythingReachable(t *testing.T) {
 		}
 		for _, e := range w.enemies {
 			if !seen[[2]int{e.X, e.Y}] {
-				t.Fatalf("enemy group unreachable at (%d,%d)", e.X, e.Y)
+				t.Fatalf("seed %d: enemy group unreachable at (%d,%d)", seed, e.X, e.Y)
 			}
 		}
 		if !seen[[2]int{w.npcDot.X, w.npcDot.Y}] {
-			t.Fatalf("merchant unreachable at (%d,%d)", w.npcDot.X, w.npcDot.Y)
+			t.Fatalf("seed %d: merchant unreachable at (%d,%d)", seed, w.npcDot.X, w.npcDot.Y)
 		}
 	}
 }
 
-// TestWaterBlocksMovement: water is impassable and the log says so.
+// TestWaterBlocksMovement: water blocks every cardinal direction and the
+// log says why; dry tiles on both sides still allow movement.
 func TestWaterBlocksMovement(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	p := s.Join("fp", "guest")
 
-	s.state.tiles[p.Y] = strings.Repeat(",", WorldW)
-	row := []rune(s.state.tiles[p.Y])
-	tilepos := p.X + 1
-	if tilepos >= WorldW { // keep the east neighbour open elsewhere
-		tilepos = p.X - 1
+	dirs := []struct {
+		name   string
+		dx, dy int
+	}{
+		{"east", 1, 0},
+		{"west", -1, 0},
+		{"south", 0, 1},
+		{"north", 0, -1},
 	}
-	row[tilepos] = tileWater
-	s.state.tiles[p.Y] = string(row)
+	for _, d := range dirs {
+		t.Run(d.name, func(t *testing.T) {
+			wx, wy := p.X+d.dx, p.Y+d.dy
+			s.playersMu.Lock()
+			s.state.setTileAbsolute(wx, wy, tileWater)
+			s.playersMu.Unlock()
+			r := s.Interact("fp", d.dx, d.dy)
+			if r.Player.X != p.X || r.Player.Y != p.Y {
+				t.Fatalf("movement into water moved player to (%d,%d), want (%d,%d)",
+					r.Player.X, r.Player.Y, p.X, p.Y)
+			}
+			if len(r.Events) == 0 || !strings.Contains(r.Events[len(r.Events)-1], "water") {
+				t.Fatalf("water block should log why: %v", r.Events)
+			}
+			// Restore dry land for the next direction / final step.
+			s.playersMu.Lock()
+			s.state.setTileAbsolute(wx, wy, tileField)
+			s.playersMu.Unlock()
+		})
+	}
 
-	if tilepos > p.X {
-		r := s.Interact("fp", 1, 0)
-		if r.Player.X != p.X {
-			t.Fatal("movement into water must not move the player")
-		}
-		if len(r.Events) == 0 || !strings.Contains(r.Events[len(r.Events)-1], "water") {
-			t.Fatalf("water block should log why: %v", r.Events)
-		}
+	// A dry tile steps normally after the blocked directions.
+	r := s.Interact("fp", 1, 0)
+	if r.Player.X != p.X+1 || r.Player.Y != p.Y {
+		t.Fatalf("dry step after water blocks landed at (%d,%d), want (%d,%d)",
+			r.Player.X, r.Player.Y, p.X+1, p.Y)
 	}
 }
 
 // TestFightLifecycle: bump → fight, attack kills, loot arrives, fight
-// over. Seeded RNG keeps it deterministic.
+// over, then the dead group respawns on the tick clock. Seeded RNG keeps
+// every reward/loot roll deterministic.
 func TestFightLifecycle(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
-	s.state.rnd = rand.New(rand.NewSource(1))
+	s.state.rnd = rand.New(rand.NewSource(3))
 	p := s.Join("fp", "guest")
 
 	e := &Enemy{ID: 1, Name: "rust hounds", X: p.X + 1, Y: p.Y, Count: 2, HP: 1, MaxHP: 10, Level: 1}
 	s.state.enemies[1] = e
 
 	r := s.Interact("fp", 1, 0)
-	if r.Fight == nil {
-		t.Fatal("bumping an enemy dot must open a fight")
+	if r.Fight == nil || r.Fight.EnemyID != 1 {
+		t.Fatalf("bumping an enemy dot must open a fight: %+v", r.Fight)
 	}
 
 	r = s.Command("fp", "attack", 0)
 	if r.Fight != nil {
 		t.Fatal("enemy with 1 hp must die on the first attack")
 	}
-	if r.Player.XP == 0 || r.Player.Coins <= p.Coins {
-		t.Fatalf("kill should pay out: xp=%d coins=%d", r.Player.XP, r.Player.Coins)
-	}
 	if e.HP != 0 {
 		t.Fatalf("dead enemy hp should be 0, got %d", e.HP)
 	}
+	// Seed 3 roll: coins Intn(8)=1 + 3 + 3*Count(2) = 10, xp 5+6*2 = 17,
+	// potion Intn(5)=1 (<2) drops one dark potion.
+	if r.Player.Coins != startCoins+10 {
+		t.Fatalf("kill coins = %d, want %d", r.Player.Coins, startCoins+10)
+	}
+	if r.Player.XP != 5+6*2 {
+		t.Fatalf("kill xp = %d, want %d", r.Player.XP, 5+6*2)
+	}
+	if r.Player.Inventory["dark potions"] != 1 {
+		t.Fatalf("loot drop missing: inventory=%+v", r.Player.Inventory)
+	}
+	if joined := strings.Join(r.Events, "\n"); !strings.Contains(joined, "pocket a dark potion") {
+		t.Fatalf("loot event missing: %v", r.Events)
+	}
+	if e.respawnAt.IsZero() {
+		t.Fatal("killed enemy missing respawn timer")
+	}
 
-	// walking away is free again
+	// walking over the dead dot is free again and does not reopen a fight
 	r = s.Interact("fp", 1, 0)
 	if r.Fight != nil {
 		t.Fatal("bumping the dead dot must not reopen a fight")
 	}
-}
+	if r.Player.X != p.X+1 || r.Player.Y != p.Y {
+		t.Fatalf("dead dot should be plain walkable terrain: player at (%d,%d)",
+			r.Player.X, r.Player.Y)
+	}
 
-// TestFightDeathRespawn: losing returns the player to spawn, halves
-// the purse, and clears the fight — never a dead end.
-func TestFightDeathRespawn(t *testing.T) {
-	s := NewServer()
-	flatten(s)
-	s.state.rnd = rand.New(rand.NewSource(2))
-	p := s.Join("fp", "guest")
-	coinsBefore := p.Coins
-
-	e := &Enemy{ID: 9, Name: "black choir", X: p.X + 1, Y: p.Y, Count: 4, HP: 1_000_000, MaxHP: 1_000_000, Level: 9}
-	s.state.enemies[9] = e
+	// Once its respawn timer elapsed, the tick restores HP/stats and
+	// clears the timer (deterministic via a past timestamp, no sleep).
 	s.playersMu.Lock()
-	s.players["fp"].HP = 1 // barely standing — one answering blow kills
+	e.respawnAt = time.Now().Add(-time.Second)
 	s.playersMu.Unlock()
-	s.Interact("fp", 1, 0)
-
-	r := s.Command("fp", "attack", 0)
-	if r.Fight != nil {
-		t.Fatal("death must clear the fight")
+	s.tick(0)
+	s.playersMu.Lock()
+	respawned := *e
+	s.playersMu.Unlock()
+	if respawned.respawnAt != (time.Time{}) {
+		t.Fatalf("respawned enemy kept timer: %v", respawned.respawnAt)
 	}
-	got := r.Player
-	if got.X != WorldW/2 || got.Y != WorldH/2 {
-		t.Fatalf("death should respawn at spawn, got (%d,%d)", got.X, got.Y)
+	wantMax := 5*respawned.Count + 2*respawned.Level
+	if respawned.HP <= 0 || respawned.MaxHP != wantMax ||
+		respawned.HP < wantMax/2 || respawned.HP > wantMax {
+		t.Fatalf("respawned hp bounds wrong (want max %d): %+v", wantMax, respawned)
 	}
-	if got.HP != got.MaxHP || got.Coins > coinsBefore/2+coinsBefore%2 {
-		t.Fatalf("death should restore health and halve the purse: %+v", got)
+	rows := s.Enemies()
+	if len(rows) != 1 || rows[0].HP <= 0 {
+		t.Fatalf("respawned group not live: %+v", rows)
 	}
 }
 
-// TestStorePurchase: coin out, potion in; and closing works.
+// TestFightDeathRespawn: losing returns the player to spawn, halves the
+// purse with exact equality (including zero/odd purses), restores HP and
+// mana, and clears the fight — never a dead end.
+func TestFightDeathRespawn(t *testing.T) {
+	cases := []struct {
+		name      string
+		coins     int
+		wantCoins int
+	}{
+		{"zero", 0, 0},
+		{"one", 1, 1},
+		{"ten", 10, 5},
+		{"eleven", 11, 6},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			flatten(s)
+			s.state.rnd = rand.New(rand.NewSource(2))
+			p := s.Join("fp", "guest")
+			w := s.state
+			e := &Enemy{ID: 9, Name: "black choir", X: p.X + 1, Y: p.Y, Count: 4, HP: 1_000_000, MaxHP: 1_000_000, Level: 9}
+			w.enemies[9] = e
+			s.playersMu.Lock()
+			live := s.players["fp"]
+			live.HP = 1 // barely standing — one answering blow kills
+			live.Mana = 0
+			live.Coins = tc.coins
+			s.playersMu.Unlock()
+			s.Interact("fp", 1, 0)
+
+			r := s.Command("fp", "attack", 0)
+			if r.Fight != nil {
+				t.Fatal("death must clear the fight")
+			}
+			got := r.Player
+			if got.X != WorldW/2 || got.Y != WorldH/2 {
+				t.Fatalf("death should respawn at spawn, got (%d,%d)", got.X, got.Y)
+			}
+			if got.HP != got.MaxHP || got.Mana != got.MaxMana {
+				t.Fatalf("death should restore health/mana: hp=%d/%d mana=%d/%d",
+					got.HP, got.MaxHP, got.Mana, got.MaxMana)
+			}
+			if got.Coins != tc.wantCoins {
+				t.Fatalf("death purse = %d for %d coins, want %d", got.Coins, tc.coins, tc.wantCoins)
+			}
+		})
+	}
+}
+
+// TestStorePurchase: bump the merchant opens the counter; buy takes coin
+// and grants the potion; closing leaves the counter with a nil Shop mirror.
 func TestStorePurchase(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	p := s.Join("fp", "guest")
+	s.playersMu.Lock()
+	s.state.npcDot = Dot{X: p.X + 1, Y: p.Y, Kind: "npc", Name: merchantName, Count: 1}
+	s.playersMu.Unlock()
+
+	// A real bump opens the wander counter.
+	open := s.Interact("fp", 1, 0)
+	if open.Shop == nil {
+		t.Fatalf("merchant bump did not open the store: %+v", open.Events)
+	}
+	if open.Shop.Keeper != merchantName || len(open.Shop.Lines) != 4 {
+		t.Fatalf("wander counter wrong: %+v", open.Shop)
+	}
+
 	s.playersMu.Lock()
 	s.players["fp"].Coins = 50 // the starting purse can't afford much
 	s.playersMu.Unlock()
-	s.Command("fp", "buy", 1)
-
-	got, _ := s.State("fp")
-	if got.Coins != 38 || got.Inventory["dark potions"] != 1 {
-		t.Fatalf("purchase failed: %+v", got)
+	r := s.Command("fp", "buy", 1)
+	if r.Shop == nil {
+		t.Fatal("buying must keep the mounted Shop mirror")
+	}
+	if r.Player.Coins != 38 || r.Player.Inventory["dark potions"] != 1 {
+		t.Fatalf("purchase failed: coins=%d inv=%+v", r.Player.Coins, r.Player.Inventory)
 	}
 
-	r := s.Command("fp", "buy", 1)
-	if r.Player.Coins != 26 || r.Player.Inventory["dark potions"] != 2 {
-		t.Fatalf("after second purchase: %+v", r.Player)
+	r = s.Command("fp", "buy", 1)
+	if r.Player.Coins != 26 || r.Player.Inventory["dark potions"] != 2 || r.Shop == nil {
+		t.Fatalf("after second purchase: coins=%d inv=%+v shop=%v",
+			r.Player.Coins, r.Player.Inventory, r.Shop != nil)
 	}
 
 	r = s.Command("fp", "close", 0)
@@ -166,34 +265,72 @@ func TestStorePurchase(t *testing.T) {
 	if got, _ := s.State("fp"); got.Coins != 26 {
 		t.Fatalf("coins after close: %d", got.Coins)
 	}
-	_ = p
+	s.playersMu.Lock()
+	browseRef := s.storeOf["fp"]
+	s.playersMu.Unlock()
+	if browseRef != "" {
+		t.Fatalf("close left a browsing ref: %q", browseRef)
+	}
+	if noop := s.Command("fp", "noop", 0); noop.Shop != nil {
+		t.Fatalf("closed shop mirror resurrected: %+v", noop.Shop)
+	}
 }
 
-// TestTickRegen: wound players heal on the slow clock.
+// TestTickRegen: wound players heal/mana on the slow clock with exact
+// per-tick increments, capped at MaxHP/MaxMana.
 func TestTickRegen(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
-	p := s.Join("fp", "guest")
-	p.HP = 3
-	p.Mana = 0
+	s.Join("fp", "guest")
 	s.playersMu.Lock()
 	sp := s.players["fp"]
 	sp.HP, sp.Mana = 3, 0
+	sp.MaxHP, sp.MaxMana = 12, 6
 	s.playersMu.Unlock()
 
-	for i := 0; i < 32; i++ {
+	// 4 ticks: one HP (every 4), no mana (every 8).
+	for i := 0; i < 4; i++ {
 		s.tick(i)
 	}
 	got, _ := s.State("fp")
-	if got.HP <= 3 || got.Mana <= 0 {
-		t.Fatalf("regen broken: %+v", got)
+	if got.HP != 4 || got.Mana != 0 {
+		t.Fatalf("after 4 ticks: hp=%d mana=%d, want 4/0", got.HP, got.Mana)
+	}
+	// 8 ticks total: second HP + first mana.
+	for i := 4; i < 8; i++ {
+		s.tick(i)
+	}
+	got, _ = s.State("fp")
+	if got.HP != 5 || got.Mana != 1 {
+		t.Fatalf("after 8 ticks: hp=%d mana=%d, want 5/1", got.HP, got.Mana)
+	}
+	// 32 ticks total: 8 HP steps -> 11, 4 mana steps -> 4.
+	for i := 8; i < 32; i++ {
+		s.tick(i)
+	}
+	got, _ = s.State("fp")
+	if got.HP != 11 || got.Mana != 4 {
+		t.Fatalf("after 32 ticks: hp=%d mana=%d, want 11/4", got.HP, got.Mana)
+	}
+
+	// Near-max values stop at the caps and never overflow.
+	s.playersMu.Lock()
+	sp.HP, sp.Mana = sp.MaxHP-1, sp.MaxMana-1
+	s.playersMu.Unlock()
+	for i := 0; i < 16; i++ {
+		s.tick(i)
+	}
+	got, _ = s.State("fp")
+	if got.HP != got.MaxHP || got.Mana != got.MaxMana {
+		t.Fatalf("regen caps wrong: hp=%d/%d mana=%d/%d",
+			got.HP, got.MaxHP, got.Mana, got.MaxMana)
 	}
 }
 
 // --- WP-13 growth/terrain/region/spawn regressions ---------------------------
 
 func TestGrowthPreservesMemoryModeEditsAndGates(t *testing.T) {
-	s := NewServer() // classic seed-env server: loaded == nil (memory mode)
+	s := newTestServer(t) // classic seed-env server: loaded == nil (memory mode)
 	flatten(s)
 	w := s.state
 
@@ -330,7 +467,7 @@ func TestDiagonalGrowthOnlyCarvesFreshBand(t *testing.T) {
 	}
 	for _, d := range dirs {
 		t.Run(d.name, func(t *testing.T) {
-			s := NewServer()
+			s := newTestServer(t)
 			w := s.state
 			// Make all OLD terrain water; diagonal growth must not
 			// terraform any tile inside the old rect.
@@ -363,7 +500,7 @@ func TestDiagonalGrowthOnlyCarvesFreshBand(t *testing.T) {
 }
 
 func TestAbsorbRejectsHugeGrowthTarget(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	w := s.state
 	before := w.rect()
 	v := w.version

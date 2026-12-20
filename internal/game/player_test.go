@@ -11,7 +11,7 @@ import (
 // flatten (defined in debug.go) normalizes the world for tests.
 
 func TestJoinIdempotentPerFingerprint(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 
 	p1 := s.Join("SHA256:abc", "guest")
@@ -28,7 +28,7 @@ func TestJoinIdempotentPerFingerprint(t *testing.T) {
 }
 
 func TestMoveExploresPastOldBounds(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.Join("fp", "guest")
 
@@ -57,7 +57,7 @@ func TestMoveExploresPastOldBounds(t *testing.T) {
 }
 
 func TestMoveUnknownPlayer(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	if _, ok := s.Move("nobody", 1, 0); ok {
 		t.Fatal("moving an unknown player should fail")
 	}
@@ -67,7 +67,7 @@ func TestMoveUnknownPlayer(t *testing.T) {
 }
 
 func TestStaleReaper(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	s.Join("gone", "old")
 	s.Join("here", "fresh")
 
@@ -87,7 +87,7 @@ func TestStaleReaper(t *testing.T) {
 }
 
 func TestLeave(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	s.Join("fp", "guest")
 	s.Leave("fp")
 	if _, ok := s.State("fp"); ok {
@@ -196,7 +196,7 @@ func assertPlayerStateGone(t *testing.T, s *Server, fp string) {
 }
 
 func TestLeaveCleansAllPerPlayerState(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.Join("fp", "guest")
 	s.Join("keep", "guest")
@@ -217,7 +217,7 @@ func TestLeaveCleansAllPerPlayerState(t *testing.T) {
 }
 
 func TestReapStaleCleansAllPerPlayerState(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.Join("stale", "old")
 	s.Join("fresh", "new")
@@ -251,7 +251,7 @@ func TestCommandRefreshesLastSeen(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := NewServer()
+			s := newTestServer(t)
 			flatten(s)
 			s.Join("fp", "guest")
 			s.playersMu.Lock()
@@ -269,7 +269,7 @@ func TestCommandRefreshesLastSeen(t *testing.T) {
 }
 
 func TestRespawnCleansOverlaysAndTownRef(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.playersMu.Lock()
 	s.state.rnd = rand.New(rand.NewSource(3))
@@ -319,7 +319,7 @@ func TestRespawnCleansOverlaysAndTownRef(t *testing.T) {
 }
 
 func TestJoinTakeoverCleansSessionState(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.Join("fp", "guest")
 	seedPlayerStateForTest(t, s, "fp")
@@ -350,7 +350,7 @@ func TestJoinTakeoverCleansSessionState(t *testing.T) {
 
 func TestResultReturnsIndependentCopies(t *testing.T) {
 	t.Run("player inventory and quests", func(t *testing.T) {
-		s := NewServer()
+		s := newTestServer(t)
 		flatten(s)
 		s.Join("fp", "guest")
 		s.playersMu.Lock()
@@ -387,12 +387,12 @@ func TestResultReturnsIndependentCopies(t *testing.T) {
 	})
 
 	t.Run("fight", func(t *testing.T) {
-		s := NewServer()
+		s := newTestServer(t)
 		flatten(s)
 		s.playersMu.Lock()
 		s.state.rnd = rand.New(rand.NewSource(1))
 		s.playersMu.Unlock()
-		start := s.Join("fp", "guest")
+		s.Join("fp", "guest")
 		s.playersMu.Lock()
 		w := s.state
 		e := &Enemy{ID: 1, Name: "rust hounds", X: w.spawnX + 1, Y: w.spawnY,
@@ -416,11 +416,10 @@ func TestResultReturnsIndependentCopies(t *testing.T) {
 			t.Fatalf("Result.Fight mutation leaked into server state: %+v (orig %d/%q/%d)",
 				live, origHP, origName, origPlayerHP)
 		}
-		_ = start
 	})
 
 	t.Run("talk", func(t *testing.T) {
-		s := NewServer()
+		s := newTestServer(t)
 		flatten(s)
 		s.Join("fp", "guest")
 		s.playersMu.Lock()
@@ -456,7 +455,7 @@ func TestResultReturnsIndependentCopies(t *testing.T) {
 	})
 
 	t.Run("shop", func(t *testing.T) {
-		s := NewServer()
+		s := newTestServer(t)
 		flatten(s)
 		s.Join("fp", "guest")
 		s.playersMu.Lock()
@@ -488,7 +487,7 @@ func TestResultReturnsIndependentCopies(t *testing.T) {
 	})
 
 	t.Run("stay", func(t *testing.T) {
-		s := NewServer()
+		s := newTestServer(t)
 		flatten(s)
 		s.Join("fp", "guest")
 		s.playersMu.Lock()
@@ -515,7 +514,7 @@ func TestResultReturnsIndependentCopies(t *testing.T) {
 	})
 
 	t.Run("events and world", func(t *testing.T) {
-		s := NewServer()
+		s := newTestServer(t)
 		flatten(s)
 		s.Join("fp", "guest")
 		s.playersMu.Lock()
@@ -547,7 +546,7 @@ func TestResultReturnsIndependentCopies(t *testing.T) {
 }
 
 func TestMoveAndInteractRejectInvalidDeltas(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	start := s.Join("fp", "guest")
 	before := s.WorldSummary("")
@@ -584,7 +583,7 @@ func TestMoveAndInteractRejectInvalidDeltas(t *testing.T) {
 }
 
 func TestCommandRejectsOutOfRangeBuyUseArgs(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	s.Join("fp", "guest")
 	s.playersMu.Lock()
@@ -615,7 +614,7 @@ func TestCommandRejectsOutOfRangeBuyUseArgs(t *testing.T) {
 }
 
 func TestConcurrentPlayerLifecycle(t *testing.T) {
-	s := NewServer()
+	s := newTestServer(t)
 	flatten(s)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
