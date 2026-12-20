@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -132,71 +131,17 @@ func concurrentCall(t *testing.T, n int, fn func(i int) error) []error {
 	return errs
 }
 
-func cleanupDocKeys(t *testing.T, d *Document, keys ...string) {
-	t.Helper()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for _, k := range keys {
-			if _, err := d.pool.Exec(ctx, `DELETE FROM documents WHERE key = $1`, k); err != nil {
-				t.Logf("cleanup doc key %s: %v", k, err)
-			}
-		}
-	})
-}
-
-// Integration tests against the real containers. Skipped unless
-// STORAGE_INTEGRATION=1 and the databases are reachable on localhost
-// (`docker compose up postgres docdb` exposes 5432/5433):
+// Integration tests against the real containers. Every test runs in its own
+// isolated schema (created and dropped by testutil_test.go); default unit runs
+// skip unless STORAGE_INTEGRATION=1 is set:
 //
-//	STORAGE_INTEGRATION=1 go test ./internal/storage -v
-func integrationEnabled(t *testing.T) {
-	t.Helper()
-	if os.Getenv("STORAGE_INTEGRATION") != "1" {
-		t.Skip("set STORAGE_INTEGRATION=1 to run against real databases")
-	}
-}
-
-func testCfg() Config {
-	cfg := ConfigFromEnv()
-	cfg.MaxRetries = 2
-	cfg.RetryWait = time.Second
-	return cfg
-}
-
-// purge deletes fixture rows so tests stay idempotent across runs —
-// CreateAccount is insert-only (ErrConflict), never an upsert.
-func purge(t *testing.T, d *Document, keys ...string) {
-	t.Helper()
-	for _, k := range keys {
-		if _, err := d.pool.Exec(context.Background(),
-			`DELETE FROM documents WHERE key = $1`, k); err != nil {
-			t.Fatalf("purge %s: %v", k, err)
-		}
-	}
-}
-
-var (
-	acctGrim  = "account:grim-thistle-91"
-	acctDup   = "account:grim-thistle-92"
-	acctIcy   = "account:icy-fir-374"
-	acctReap  = "account:reap-target-01"
-	credTest1 = "cred:ssh:SHA256:testkey123"
-	credLap2  = "cred:ssh:SHA256:laptop2"
-)
-
+//	STORAGE_INTEGRATION=1 go test ./internal/storage -count=1
 func TestIntegrationRelational(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	r := isolatedRelational(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	r, err := connectPostgres(ctx, cfg.PostgresDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect postgres: %v", err)
-	}
-	defer r.Close()
 
 	g, err := r.SaveGeneration(ctx, Generation{
 		Kind: "test", Model: "stub-model", Prompt: "describe a tavern", Output: "a dimly lit room",
@@ -228,18 +173,10 @@ func TestIntegrationRelational(t *testing.T) {
 
 func TestIntegrationDocument(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	d := isolatedDocument(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	d, err := connectDocument(ctx, cfg.DocumentDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect docdb: %v", err)
-	}
-	defer d.Close()
-
-	purge(t, d, acctGrim, acctDup, acctIcy, acctReap, credTest1, credLap2, "cred:ssh:SHA256:reap-target-01")
 
 	// --- create + lookups ---
 	a := Account{
@@ -362,18 +299,10 @@ func TestIntegrationDocument(t *testing.T) {
 
 func TestIntegrationUnverifiedReaperList(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	d := isolatedDocument(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	d, err := connectDocument(ctx, cfg.DocumentDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect docdb: %v", err)
-	}
-	defer d.Close()
-
-	purge(t, d, acctReap)
 
 	old := time.Now().UTC().Add(-48 * time.Hour)
 	a := Account{Name: "reap-target-01", CreatedAt: old}
@@ -398,16 +327,10 @@ func TestIntegrationUnverifiedReaperList(t *testing.T) {
 
 func TestIntegrationBothBackendsAreSeparateContainers(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	s := isolatedStore(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	s, err := Connect(ctx, cfg)
-	if err != nil {
-		t.Fatalf("Connect both: %v", err)
-	}
-	defer s.Close()
 
 	if err := s.Relational.Ping(ctx); err != nil {
 		t.Fatalf("relational ping: %v", err)
@@ -423,21 +346,14 @@ func TestIntegrationBothBackendsAreSeparateContainers(t *testing.T) {
 //	STORAGE_INTEGRATION=1 go test ./internal/storage -run TestIntegrationDocumentConcurrentAtomicity -count=1
 func TestIntegrationDocumentConcurrentAtomicity(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	d := isolatedDocument(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-
-	d, err := connectDocument(ctx, cfg.DocumentDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect docdb: %v", err)
-	}
-	t.Cleanup(d.Close)
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	// --- concurrent create: one winner, no overwrite ---
 	createName := "wp09-create-" + suffix
 	createCred := "SHA256:wp09-create-" + suffix
-	cleanupDocKeys(t, d, accountKey(createName), credentialKey("ssh", createCred))
 	errs := concurrentCall(t, 8, func(i int) error {
 		return d.CreateAccount(ctx, Account{
 			Name:        createName,
@@ -465,7 +381,6 @@ func TestIntegrationDocumentConcurrentAtomicity(t *testing.T) {
 	nameA := "wp09-ren-a-" + suffix
 	nameB := "wp09-ren-b-" + suffix
 	nameT := "wp09-ren-t-" + suffix
-	cleanupDocKeys(t, d, accountKey(nameA), accountKey(nameB), accountKey(nameT))
 	for _, n := range []string{nameA, nameB} {
 		if err := d.CreateAccount(ctx, Account{Name: n, Credentials: []Credential{}}); err != nil {
 			t.Fatalf("create rename fixture %s: %v", n, err)
@@ -501,11 +416,9 @@ func TestIntegrationDocumentConcurrentAtomicity(t *testing.T) {
 
 	// --- concurrent attach (steals): single credential owner invariant ---
 	sharedCred := "SHA256:wp09-shared-" + suffix
-	cleanupDocKeys(t, d, credentialKey("ssh", sharedCred))
 	targets := make([]string, 4)
 	for i := range targets {
 		targets[i] = fmt.Sprintf("wp09-attach-%d-%s", i, suffix)
-		cleanupDocKeys(t, d, accountKey(targets[i]))
 		if err := d.CreateAccount(ctx, Account{Name: targets[i], Credentials: []Credential{}}); err != nil {
 			t.Fatalf("create attach fixture: %v", err)
 		}
@@ -544,8 +457,11 @@ func TestIntegrationDocumentConcurrentAtomicity(t *testing.T) {
 	// --- password: SetPassword writes hash+acked atomically; concurrent
 	// SetPassword/Ack/SetPasswordHash never loses either field ---
 	passName := "wp09-pass-" + suffix
-	cleanupDocKeys(t, d, accountKey(passName))
-	if err := d.CreateAccount(ctx, Account{Name: passName, Credentials: []Credential{}}); err != nil {
+	if err := d.CreateAccount(ctx, Account{
+		Name:        passName,
+		Credentials: []Credential{{Type: "ssh", ID: "SHA256:wp09-pass-" + suffix, Added: time.Now().UTC()}},
+		Body:        map[string]any{"class": "ranger"},
+	}); err != nil {
 		t.Fatalf("create password fixture: %v", err)
 	}
 	if err := d.SetPassword(ctx, "wp09-missing-"+suffix, "hash", true); !errors.Is(err, ErrNotFound) {
@@ -558,6 +474,9 @@ func TestIntegrationDocumentConcurrentAtomicity(t *testing.T) {
 	if err != nil || got.PasswordHash != "hash-1" || !got.PasswordAcked {
 		t.Fatalf("SetPassword did not write both fields atomically: %+v err=%v", got, err)
 	}
+	if got.Body["class"] != "ranger" || len(got.Credentials) != 1 {
+		t.Fatalf("SetPassword clobbered unrelated account fields: %+v", got)
+	}
 	if err := d.SetPassword(ctx, passName, "hash-2", false); err != nil {
 		t.Fatalf("SetPassword unacked: %v", err)
 	}
@@ -565,10 +484,12 @@ func TestIntegrationDocumentConcurrentAtomicity(t *testing.T) {
 	if err != nil || got.PasswordHash != "hash-2" || got.PasswordAcked {
 		t.Fatalf("SetPassword(false) did not update both fields: %+v err=%v", got, err)
 	}
+	if got.Body["class"] != "ranger" || len(got.Credentials) != 1 {
+		t.Fatalf("SetPassword(false) clobbered unrelated account fields: %+v", got)
+	}
 
 	// Concurrent AckPassword + SetPasswordHash: neither update is lost.
 	ackName := "wp09-ack-" + suffix
-	cleanupDocKeys(t, d, accountKey(ackName))
 	if err := d.CreateAccount(ctx, Account{Name: ackName, Credentials: []Credential{}}); err != nil {
 		t.Fatalf("create ack fixture: %v", err)
 	}
@@ -613,29 +534,130 @@ func TestIntegrationDocumentConcurrentAtomicity(t *testing.T) {
 	}
 }
 
+// TestIntegrationDocumentConstraintAndRenameConflict covers credential-index
+// uniqueness under concurrent distinct-name creates, duplicate-credential
+// rejection without partial writes, and rename-onto-taken-name rollback.
+func TestIntegrationDocumentConstraintAndRenameConflict(t *testing.T) {
+	integrationEnabled(t)
+	d := isolatedDocument(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	if err := d.migrate(ctx); err != nil {
+		t.Fatalf("idempotent document migrate: %v", err)
+	}
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	// Same credential on distinct account names: exactly one winner, no
+	// dangling credential index or partially created accounts.
+	sharedCred := "SHA256:wp09-shared-create-" + suffix
+	names := make([]string, 6)
+	for i := range names {
+		names[i] = fmt.Sprintf("wp09-credrace-%d-%s", i, suffix)
+	}
+	createErrs := concurrentCall(t, len(names), func(i int) error {
+		return d.CreateAccount(ctx, Account{
+			Name:        names[i],
+			Credentials: []Credential{{Type: "ssh", ID: sharedCred, Added: time.Now().UTC()}},
+		})
+	})
+	winner := ""
+	wins := 0
+	for i, err := range createErrs {
+		switch {
+		case err == nil:
+			wins++
+			winner = names[i]
+		case errors.Is(err, ErrConflict):
+		default:
+			t.Fatalf("concurrent credential create %d unexpected error: %v", i, err)
+		}
+	}
+	if wins != 1 || winner == "" {
+		t.Fatalf("concurrent credential create: wins=%d errs=%v", wins, createErrs)
+	}
+	owner, err := d.AccountByCredential(ctx, "ssh", sharedCred)
+	if err != nil || owner.Name != winner {
+		t.Fatalf("credential owner after race: %+v err=%v (winner=%s)", owner, err, winner)
+	}
+	for _, name := range names {
+		acc, err := d.AccountByName(ctx, name)
+		if name == winner {
+			if err != nil || len(acc.Credentials) != 1 || acc.Credentials[0].ID != sharedCred {
+				t.Fatalf("winner account malformed: %+v err=%v", acc, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("losing account %s should not exist, got %+v err=%v", name, acc, err)
+		}
+	}
+
+	// Duplicate credential on an existing different account is rejected and
+	// leaves the owner/account rows untouched.
+	cred2 := "SHA256:wp09-dup-" + suffix
+	nameA := "wp09-owner-a-" + suffix
+	nameB := "wp09-owner-b-" + suffix
+	if err := d.CreateAccount(ctx, Account{
+		Name:        nameA,
+		Credentials: []Credential{{Type: "ssh", ID: cred2, Added: time.Now().UTC()}},
+		Body:        map[string]any{"class": "mage"},
+	}); err != nil {
+		t.Fatalf("create owner a: %v", err)
+	}
+	if err := d.CreateAccount(ctx, Account{Name: nameB, Credentials: []Credential{}}); err != nil {
+		t.Fatalf("create owner b: %v", err)
+	}
+	if err := d.CreateAccount(ctx, Account{
+		Name:        "wp09-dup-target-" + suffix,
+		Credentials: []Credential{{Type: "ssh", ID: cred2, Added: time.Now().UTC()}},
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate credential create should ErrConflict, got %v", err)
+	}
+	if owner, err := d.AccountByCredential(ctx, "ssh", cred2); err != nil || owner.Name != nameA {
+		t.Fatalf("duplicate credential create changed owner: %+v err=%v", owner, err)
+	}
+	if _, err := d.AccountByName(ctx, "wp09-dup-target-"+suffix); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed duplicate create left account behind: %v", err)
+	}
+
+	// Rename onto an existing name is rejected atomically; both accounts and
+	// indexes remain intact.
+	if err := d.RenameAccount(ctx, nameB, nameA); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rename onto existing account should ErrConflict, got %v", err)
+	}
+	if gotA, err := d.AccountByName(ctx, nameA); err != nil || gotA.Body["class"] != "mage" {
+		t.Fatalf("conflicting rename mutated target: %+v err=%v", gotA, err)
+	}
+	if _, err := d.AccountByName(ctx, nameB); err != nil {
+		t.Fatalf("conflicting rename lost source: %v", err)
+	}
+	renamedTo := "wp09-renamed-a-" + suffix
+	if err := d.RenameAccount(ctx, nameA, renamedTo); err != nil {
+		t.Fatalf("rename owner a: %v", err)
+	}
+	if owner, err := d.AccountByCredential(ctx, "ssh", cred2); err != nil || owner.Name != renamedTo {
+		t.Fatalf("rename did not rekey credential index: %+v err=%v", owner, err)
+	}
+	if got, err := d.AccountByName(ctx, renamedTo); err != nil || got.Body["class"] != "mage" {
+		t.Fatalf("rename lost account fields: %+v err=%v", got, err)
+	}
+}
+
 // TestIntegrationDocumentUnverifiedBeforeTypedTime checks typed
 // timestamptz comparison, timezone handling, missing-acked handling,
 // ordering, and bounded scans.
 func TestIntegrationDocumentUnverifiedBeforeTypedTime(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	d := isolatedDocument(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	d, err := connectDocument(ctx, cfg.DocumentDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect docdb: %v", err)
-	}
-	t.Cleanup(d.Close)
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	oldName := "wp09-old-" + suffix
 	recentName := "wp09-recent-" + suffix
 	ackedName := "wp09-acked-" + suffix
 	rawName := "wp09-raw-" + suffix
-	cleanupDocKeys(t, d,
-		accountKey(oldName), accountKey(recentName),
-		accountKey(ackedName), accountKey(rawName))
 
 	tz := time.FixedZone("testzone", -7*3600)
 	old := time.Now().UTC().Add(-48 * time.Hour).In(tz)
