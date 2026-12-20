@@ -155,7 +155,8 @@ func teaSession(accts *auth.Accounts, world *game.Server, s ssh.Session) (tea.Mo
 	}
 	slog.Info("session connected",
 		"user", identity.User.Name,
-		"fingerprint", fp,
+		"fingerprint", identity.Fingerprint,
+		"guest", identity.IsGuest,
 		"fresh", identity.AccountFresh,
 		"term", pty.Term)
 

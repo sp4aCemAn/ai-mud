@@ -163,7 +163,7 @@ func (w charWizard) commit() (tea.Model, tea.Cmd) {
 		return w, swapIdentity(id, ScreenGame)
 	}
 
-	if w.id.Fingerprint != "" {
+	if !w.id.IsGuest && w.id.Fingerprint != "" {
 		oldName := w.id.User.Name
 		if oldName != w.name {
 			err := w.accts.RenameAccount(oldName, w.name)
@@ -297,7 +297,7 @@ func (w charWizard) View() string {
 
 	case stepReveal:
 		b.WriteString("one-time password\n\n")
-		if w.id.Fingerprint != "" {
+		if !w.id.IsGuest && w.id.Fingerprint != "" {
 			b.WriteString("your SSH key signs you in; this fallback password lets you")
 			b.WriteString(" log in from another machine. It is shown only once.\n\n")
 		} else {
