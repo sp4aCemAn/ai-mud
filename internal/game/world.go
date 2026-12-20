@@ -84,61 +84,6 @@ const (
 	tileGate = '町'
 )
 
-// blur2D runs the separable blur over a float field.
-func blur2D(field [][]float64, kernel []float64) [][]float64 {
-	h := len(field)
-	if h == 0 || len(kernel) == 0 {
-		return nil
-	}
-	w := len(field[0])
-	if w == 0 {
-		return make([][]float64, h)
-	}
-	hor := make([][]float64, h)
-	for y := 0; y < h; y++ {
-		hor[y] = make([]float64, w)
-		for x := 0; x < w; x++ {
-			acc := 0.0
-			for k, kw := range kernel {
-				sx := clamp(x+k-len(kernel)/2, 0, w-1)
-				if y < len(field) && sx < len(field[y]) {
-					acc += field[y][sx] * kw
-				}
-			}
-			hor[y][x] = acc
-		}
-	}
-	out := make([][]float64, h)
-	for y := 0; y < h; y++ {
-		out[y] = make([]float64, w)
-		for x := 0; x < w; x++ {
-			acc := 0.0
-			for k, kw := range kernel {
-				sy := clamp(y+k-len(kernel)/2, 0, h-1)
-				acc += hor[sy][x] * kw
-			}
-			out[y][x] = acc
-		}
-	}
-	return out
-}
-
-// upsample stretches src to w×h by nearest-neighbour sampling; the
-// blur rounds out the steps.
-func upsample(src [][]float64, w, h int) [][]float64 {
-	if len(src) == 0 || len(src[0]) == 0 || w <= 0 || h <= 0 {
-		return nil
-	}
-	out := make([][]float64, h)
-	for y := 0; y < h; y++ {
-		out[y] = make([]float64, w)
-		for x := 0; x < w; x++ {
-			out[y][x] = src[y*len(src)/h][x*len(src[0])/w]
-		}
-	}
-	return out
-}
-
 // heightGlyph thresholds the blurred heightmap. Water claims the low
 // end; retune the cut points here when balancing.
 func heightGlyph(h float64) rune {

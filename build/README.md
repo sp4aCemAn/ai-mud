@@ -1,9 +1,9 @@
 # Building & Running ai-mud
 
 One-stop doc for the host scripts and the container stack. The test
-chart (what guards what) lives in `tests/TESTMAP.md`; the deployed
-gotchas live in `tests/DEBUG_STATE.md`. This file covers **operating
-the thing**: install → develop → play → deploy.
+chart (what guards what, and the real gates) lives in `tests/TESTMAP.md`;
+historical session notes live in `tests/DEBUG_STATE.md`. This file covers
+**operating the thing**: install → develop → play → deploy.
 
 ## The stack, in one picture
 
@@ -11,40 +11,80 @@ the thing**: install → develop → play → deploy.
 HMAC host (your Mac)
 ├── cactus serve :1243        the game master's local brain (host binary,
 │                              NOT a container — Metal/CPU kernels live here)
-└── docker compose (stack)
-    ├── build-postgres-1  :5432   relational: world records, world_objects,
-    │                             accounts'{not served here}, generations
+└── docker compose (stack; needs repo-root .env with
+   POSTGRES_USER, POSTGRES_PASSWORD, AIMUD_ADMIN_TOKEN)
+    ├── postgres   :5432          relational: worlds, world_objects,
+    │                             object_state, world_snapshots, generations
     │                             ledger, narr_revisions (lore commits)
-    ├── build-docdb-1     :5433   jsonb docs: accounts + credentials
-    └── build-gamemaster-1  :2525 SSH game · :8081 HTTP tools/API
-        (built from build/gamemaster/Dockerfile — scratch, CGO_ENABLED=0)
+    ├── docdb      :5432 inside   jsonb docs: accounts + credentials
+    │                             (not host-published by default)
+    └── gamemaster  SSH :2525 · HTTP :8081
+        (built from build/gamemaster/Dockerfile — CGO_ENABLED=0 static
+         binary on Alpine, non-root UID 10001, read-only rootfs)
 ```
+
+Only SSH and HTTP are published to the host, both on loopback by default
+(`127.0.0.1:2525`, `127.0.0.1:8081`). Database ports are **not**
+published by default; use `docker compose ... exec postgres psql ...` for
+psql, or a temporary loopback override when host-side storage integration
+tests need `localhost:5432`/`:5433`:
+
+```yaml
+# temporary override, never commit:
+services:
+  postgres:
+    ports: ["127.0.0.1:5432:5432"]
+  docdb:
+    ports: ["127.0.0.1:5433:5432"]
+```
+
+## Required environment (repo-root `.env`)
+
+Compose interpolation fails fast when required variables are missing.
+Create an untracked **repo-root** `.env` (never commit it or real secrets):
+
+```sh
+POSTGRES_USER=aimud
+POSTGRES_PASSWORD=<long random secret; URL-safe, or percent-encode for DSN>
+AIMUD_ADMIN_TOKEN=<long random bearer token>
+```
+
+`.env.example` currently lists the AIMUD_* placeholders; add the two
+`POSTGRES_*` keys as well. From `build/` pass `--env-file ../.env`; from
+the repo root pass `--env-file .env`. `build/deploy.sh` and
+`build/dev.sh` handle this convention for you.
 
 ## Scripts
 
 | Script | What it does |
 |---|---|
-| Script | What it does |
-|---|---|
-| `build/install.sh` | Installs the HOST dependencies via Homebrew: cactus (the GM engine), expect (SSH UX smokes), golangci-lint (lint CI parity), docker (skipped when present). Go + module deps ride the Dockerfiles/dev flow, not brew. (Linux: cactus comes from source — see the quickstart link inside.) |
-| `build/compose.podman.yaml` | **Podman override** — layer it on the base compose (`podman-compose -f compose.yaml -f compose.podman.yaml up -d --build gamemaster`, or docker with `:-f` too). Carries ONLY the podman deltas: env re-pointed to `host.containers.internal`, `extra_hosts` gateway entries, and the note that cactus must bind `0.0.0.0` on Linux. Docker merges it harmlessly for testing. |
-| `build/cactus.sh` | `start / stop / status / models / ping / log` for the GM engine (`cactus serve google/gemma-4-E2B-it --no-cloud-handoff --port 1243`). Portable macOS + Linux: finds the binary (brew paths or PATH), the pid-file lives at `~/.cactus-serve.pid`, log at `~/.cactus-serve.log` (`log [n]` tails it). **On Linux + podman raise it with `CACTUS_HOST=0.0.0.0`** — rootless podman's bridge reaches the host's gateway IP, not its loopback. Cloud handoff is **pinned OFF**; `stop` even catches untracked instances (bare nohup / brew services) by name. |
-| `build/deploy.sh` | Rebuilds + deploys the stack. **The compose-cache gotcha**: it runs a real `compose build` FIRST, compares the running image stamp to the just-built one and force-recreates on mismatch (plain `up -d --build` silently reused an old image once). Waits for `/healthz`, tells you whether cactus is up. |
-| `build/dev.sh` | The TESTMAP verification stack, scriptified: gofmt (dirty files = format in place), vet, build, `go test ./... -count=1`, then — when the containers are live — `STORAGE_INTEGRATION` + the deployed-contract smoke suite (`GAME_SMOKE_LIVE_ONLY=1`). Green across the board or it stops. |
+| `build/install.sh` | Installs the HOST dependencies via Homebrew: Go toolchain (installs `go` if missing and verifies it meets the `go.mod` version), cactus (the GM engine; `--skip-cactus` explicitly opts out), expect (SSH UX smokes), golangci-lint (checks against CI pin v2.13.1), and Docker (skipped when present). Failed installs abort with an error rather than being masked. (Linux: cactus comes from source — see the quickstart link inside.) |
+| `build/compose.yaml` | Canonical local/dev stack: env-interpolated DB credentials + `AIMUD_ADMIN_TOKEN`, loopback-only host ports, no DB ports by default, read-only/non-root/cap-drop/no-new-privileges/tmpfs container hardening, healthcheck-gated startup, pinned Postgres/Go digests, host `../configs` read-only mount + named hostkey volume. Existing pgdata/docdata volumes keep their original credentials (no automated volume reset; see the OA-4 note in the file). |
+| `build/compose.podman.yaml` | **Podman override** — layer it on the base compose (`podman-compose -f compose.yaml -f compose.podman.yaml up -d --build gamemaster`, or docker with `-f` too). Carries ONLY the podman deltas: env re-pointed to `host.containers.internal`, `extra_hosts` gateway entries, and the note that cactus must bind `0.0.0.0` on Linux. Docker merges it harmlessly for testing. |
+| `build/cactus.sh` | `start / stop / status / models / ping / log` for the GM engine (`cactus serve google/gemma-4-E2B-it --no-cloud-handoff --port 1243`). Portable macOS + Linux: finds the binary (brew paths or PATH), pid-file at `~/.cactus-serve.pid`, log at `~/.cactus-serve.log` (`log [n]` tails it). Default bind is loopback `127.0.0.1`; setting `CACTUS_HOST=0.0.0.0` warns loudly (unauthenticated API). PID safety: `start`/`stop`/`status` trust the pidfile only when it holds a live process owned by this user whose command is `cactus ... serve`; stale/mismatched pidfiles are removed, and `stop` waits/verifies only that validated PID (no broad `pkill` of unrelated processes). `ping` matches the configured `CACTUS_MODEL` in `/v1/models`, errors on non-JSON/empty responses, and sends a small chat completion. Cloud handoff is **pinned OFF**. **On Linux + podman raise it with `CACTUS_HOST=0.0.0.0`** — rootless podman's bridge reaches the host's gateway IP, not its loopback. |
+| `build/deploy.sh` | Rebuilds + deploys the stack. Validates compose config and required env (fails fast if repo-root `.env` is missing and vars are unset). **The compose-cache gotcha**: it runs a real `compose build` FIRST, compares the running gamemaster image ID to the just-built one and force-recreates gamemaster on mismatch, then waits/requires `/healthz` (printing gamemaster logs and exiting nonzero on failure). Tells you whether cactus is up. |
+| `build/dev.sh` | The TESTMAP verification stack, scriptified: `gofmt -l .` (report-only; dirty files fail the script — it does **not** rewrite them), vet, build, `go test ./... -count=1`, then — if compose `postgres`/`docdb` are running — storage integration against the live containers (the Go test connects via `POSTGRES_DSN`/`DOCUMENT_DSN` host defaults or exported overrides, so expose DB ports via a temporary loopback override or export DSNs matching `.env`); when Docker/compose/services are unavailable it **warns loudly** that storage integration was skipped and prints the manual command. Finally runs the live-contract smoke suite if `/healthz` answers, otherwise standalone smokes. Uses repo-root `.env` via compose `--env-file`. |
+
+Make targets: `make build`, `make test` (`go test ./... -count=1`),
+`make test-race` (`go test -race ./... -count=1`), `make test-storage`
+(`STORAGE_INTEGRATION=1 go test ./internal/storage -count=1`), `make fmt`,
+`make lint`, `make tidy`.
 
 ## Fresh-machine quickstart
 
 ```sh
-build/install.sh                 # brew deps: docker, cactus, expect, golangci-lint
+build/install.sh                 # Go toolchain + docker, cactus, expect, golangci-lint
+# create untracked repo-root .env with POSTGRES_USER, POSTGRES_PASSWORD, AIMUD_ADMIN_TOKEN
 build/cactus.sh start            # the GM engine boots + downloads the model once (~2.5G)
 build/cactus.sh ping             # "ok" — the engine talks
-build/deploy.sh                  # the stack builds + boots; /healthz answers
+build/deploy.sh                  # validates env, builds, boots, requires /healthz
 # play:
 ssh localhost -p 2525            # (or any key — auto-mints an account)
-curl http://127.0.0.1:8081/api/world   # the ops readback
+curl -H "Authorization: Bearer $AIMUD_ADMIN_TOKEN" \
+  http://127.0.0.1:8081/api/world   # ops readback (bearer token required)
 
 # the verification loop (after every change):
-build/dev.sh                     # fmt, vet, unit tests, (+integration when containers up)
+build/dev.sh                     # gofmt check, vet, unit tests, +integration/smokes as available
 ```
 
 **Linux / podman instead of Docker Desktop:**
@@ -54,63 +94,78 @@ build/dev.sh                     # fmt, vet, unit tests, (+integration when cont
 CACTUS_HOST=0.0.0.0 build/cactus.sh start
 # 2) the stack layers the podman override (env re-pointing + gateway DNS):
 cd build
-podman-compose -f compose.yaml -f compose.podman.yaml up -d --build
+podman-compose --env-file ../.env -f compose.yaml -f compose.podman.yaml up -d --build
 #    (or docker/podman via socket: DOCKER_HOST=unix:///run/user/$UID/podman/podman.sock
-#     docker compose -f compose.yaml -f compose.podman.yaml up -d --build)
+#     docker compose --env-file ../.env -f compose.yaml -f compose.podman.yaml up -d --build)
 ```
 
-> `deploy.sh`/`dev.sh` shell out to `docker compose -f compose.yaml`; on podman either swap the engine by exporting `DOCKER_HOST` to the podman socket, or invoke the two `-f`-layered forms by hand (the override makes both engines read the same stack).
+> `deploy.sh`/`dev.sh` shell out to `docker compose`; on podman either
+> swap the engine by exporting `DOCKER_HOST` to the podman socket, or
+> invoke the two `-f`-layered forms by hand (the override makes both
+> engines read the same stack).
 
 ## Day-to-day
 
 - **Code changed**: `build/dev.sh` → `build/deploy.sh`. The deploy script
-  nails the stale-image trap; the dev script keeps fmt/vet green.
-- **Deploy without touching the DB**: `docker compose -f build/compose.yaml
-  restart gamemaster` reboots the game only (rows replay, players drop).
-- **Config lives in `configs/`**: harness persona/model (`harness.yaml`),
-  the GM's verb card (`gm_tools.json` — OpenAI function-calling format;
-  the interpreter stage reads it; removal-class verbs are
-  deliberately NOT exposed to any model).
-- **Junk ecology**: CI smoke journeys persist `smoke:*` and
-  `uX:harness-test-group` rows + villages into the live world. Sweep by
-  SQL with an explicit whitelist (do NOT delete with bare
-  `... like 'smoke%'` — the world row is NAMED smokeworld, and a strip
-  like that once nearly ate it).
+  nails the stale-image trap; the dev script keeps fmt/vet/tests green.
+- **Deploy without touching the DB**: `docker compose --env-file .env
+  -f build/compose.yaml restart gamemaster` (from the repo root) reboots
+  the game only (rows replay, players drop).
+- **Config lives in `configs/`**: harness persona/model (`harness.yaml`,
+  including interpreter stage, timeout/token/retry/response caps and
+  cooldown), the GM's verb card (`gm_tools.json` — OpenAI
+  function-calling format with rail-matched bounds; the interpreter
+  stage reads it; removal-class verbs are deliberately NOT exposed to any
+  model).
+- **Junk ecology**: older/aborted smoke runs may have left `smoke:*` or
+  `uX:harness-test-group` rows/villages in a live world. Sweep by SQL
+  with an explicit whitelist (do NOT delete with bare `... like
+  'smoke%'` — the world row is NAMED smokeworld, and a strip like that
+  once nearly ate it).
 
 ## Environment knobs (compose env / harness config)
 
 | Knob | Meaning | Today's value |
 |---|---|---|
-| `POSTGRES_DSN` / `DOCUMENT_DSN` | the two DB backends | `postgres` + `docdb` service names |
-| `HARNESS_BASE_URL` | the GM persona stage (OpenAI-compatible) | `http://host.docker.internal:1234/v1` (LM Studio, gemma-4-e4b) |
-| `HARNESS_INTERPRETER_BASE_URL` | the tool-call interpreter stage | `http://host.docker.internal:1243/v1` (cactus) |
-| `HARNESS_MODEL` / `HARNESS_INTERPRETER_MODEL` | the two models | `google/gemma-4-e4b` / `gemma-4-e2b-it-cq4` |
-| `HARNESS_COOLDOWN` | the shortest interval between two GM turns | `15s` (the poke-storm rail; raise it to slow the GM's world-building) |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` | DB credentials (required in repo-root `.env`; compose interpolates both DSNs) | no YAML defaults; fail fast if unset |
+| `AIMUD_ADMIN_TOKEN` | Bearer token for `/api/*` (required in repo-root `.env`; `/healthz` stays open; `/api/*` returns 503 when unset) | no YAML default; fail fast if unset |
+| `AIMUD_HTTP_ADDR` | Host HTTP listen address (config default loopback; compose sets container-internal `0.0.0.0:8081` behind the loopback publish) | `127.0.0.1:8081` default; compose `0.0.0.0:8081` |
+| `POSTGRES_DSN` / `DOCUMENT_DSN` | the two DB backends | compose builds from `.env` on the compose network (`postgres`/`docdb`); host defaults `localhost:5432`/`:5433` |
+| `HARNESS_BASE_URL` | the GM persona stage (OpenAI-compatible) | compose `http://host.docker.internal:1234/v1`; config default `http://localhost:1234/v1` (LM Studio, `google/gemma-4-e4b`) |
+| `HARNESS_INTERPRETER_BASE_URL` | the tool-call interpreter stage | compose `http://host.docker.internal:1243/v1` (cactus); config default empty (= same as persona) |
+| `HARNESS_MODEL` / `HARNESS_INTERPRETER_MODEL` | the two models | `google/gemma-4-e4b` / `gemma-4-e2b-it-cq4` (compose) |
+| `HARNESS_COOLDOWN` | the shortest interval between two GM turns | 15s (the poke-storm rail; raise it to slow the GM's world-building) |
 | `W_SEED` | seed-flow world's seed | `20260909` (smoke-map pinned) |
 | harness `cadence` | the heartbeat floor | 45s (the trigger is the EXPLORE event — see TESTMAP's frontier section) |
-| harness `tools_path` | the verb card | `configs/gm_tools.json` (absent = single-stage text protocol) |
+| harness `tools_path` | the verb card | `configs/gm_tools.json` (empty/missing degrades to single-stage text protocol) |
 
 ## Where the game master's logs live
 
 | Surface | What you see | Where |
 |---|---|---|
-| Game master loop | every cycle: `cycle begins` (events/players/towns), `decision` (persona turn landed), `gm spawned` / `gm raised a village` (rails placed content — with coords), `announces` (what players heard), reject reasons | **`docker logs build-gamemaster-1`** (the gamemaster's stdout; slog stderr — everything greppable) |
-| The turn ledger | one audit row per GM turn (model, prompt, output note: no-op / applied=N / declined) | **`docker exec build-postgres-1 psql -U aimud -d aimud -c "select * from generations order by id desc limit 10;"`** |
+| Game master loop | every cycle: `cycle begins` (events/players/towns), `decision` (persona turn landed), `gm spawned` / `gm raised a village` (rails placed content — with coords), `announces` (what players heard), reject reasons | **`docker compose --env-file .env -f build/compose.yaml logs -f gamemaster`** from repo root (gamemaster's stdout/stderr; slog stderr — everything greppable) |
+| The turn ledger | one audit row per GM turn (model, prompt, output note: no-op / applied=N / declined) | **`docker compose --env-file .env -f build/compose.yaml exec postgres psql -U "${POSTGRES_USER:-aimud}" -d aimud -c "select * from generations order by id desc limit 10;"`** |
 | Cactus (interpreter) | the servant process: model loads, request starts, `tool_calls` replies | **`~/.cactus-serve.log`** (started by `build/cactus.sh start`; `build/cactus.sh ping` = quick smoke) |
 | LM Studio (persona) | prompt cache, reasoning time, the persona's prose + tool_calls shape | the **LM Studio desktop app**'s server console (it intros the `/v1/chat/completions` traffic + model runs) |
-| In-world debug rails | every content verb announces its coordinates to players: `(at x,y) a band of … stirs` / `(at x,y) the gates of NAME rise…` | the SSH event pane (and the announce lines land in both `docker logs` and players' event logs) |
+| In-world debug rails | content verbs announce coordinates: `(at x,y) a band of … stirs` / `(at x,y) the gates of NAME rise…` | the SSH event pane (and the announce lines land in both container logs and players' event logs) |
 
 ## What lives where (packaging story, briefly)
 
-- **The Go server ships as one static binary in a scratch container**
-  (`build/gamemaster/Dockerfile`): trivial image, deps all vendored in the
-  module cache mount, no shell/dpkg — the deployment surface is one
-  compose service + two postgres ones.
+- **The Go server ships as a static `CGO_ENABLED=0` binary in a small
+  Alpine runtime container** (`build/gamemaster/Dockerfile`): builder
+  image pinned by digest downloads modules into BuildKit cache during the
+  build (no vendor directory and no module-cache mount at runtime); final
+  stage adds CA certificates and a non-root user (UID 10001), exposes
+  `2525`/`8081`, and runs under compose's read-only rootfs, tmpfs,
+  `cap_drop: ALL`, and `no-new-privileges`. The deployment surface is one
+  compose service + two Postgres containers.
 - **Cactus never enters a container.** It needs host Metal/CPU kernels;
   it runs on the Mac, and `host.docker.internal` carries the traffic.
-  Packaging for "soon": the brew tap formula (`install.sh` does this) —
-  the license attribution (MIT) and Gemma model terms are charted in
-  the README.
+  Packaging: the brew tap formula (`install.sh` installs it) — the
+  license attribution (MIT) and Gemma model terms are charted in the
+  README.
 - **Nobody bind-mounts binaries**: configs are a read-only
   `../configs:/configs` mount; the SSH host key is a named volume
-  (stable across rebuilds so clients' `known_hosts` stay valid).
+  (stable across rebuilds so clients' `known_hosts` stay valid; the
+  non-root UID owns `/.ssh` in fresh volumes, existing root-owned
+  hostkey volumes need a one-time owner-run chown — no volume reset).

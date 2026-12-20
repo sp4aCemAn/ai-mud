@@ -1,169 +1,175 @@
-# DEBUG STATE — session outcome (perf hunt SOLVED + auth hardening)
+# DEBUG STATE — historical session handoff (superseded)
 
-> This replaces the stale "slow updates / stalled pipeline" handoff. The
-> hunt ended 2026-09-10; root cause found, fixed, and verified over a
-> real SSH session into the container. Keep the Infrastructure gotchas
-> at the bottom — they are still load-bearing.
+> **Historical note.** This file records a 2026-09-10 perf-hunt and auth
+> hardening session. It is kept for context, not as a current spec:
+> several paths, tools, and behaviors mentioned below changed or were
+> deleted during the later remediation work (WP-01 hygiene purge, WP-02
+> HTTP lockdown, WP-10 auth core, WP-13 chunked world, WP-19 storage
+> isolation, WP-23 build scripts, etc.). For current tests/gates see
+> `tests/TESTMAP.md`; for current host/build operations see
+> `build/README.md`; the source is authoritative.
 
-## Outcome
+## Outcome from that session
 
 ### The 2-second frame bug — FIXED
 - **Root cause**: `GameScreen.apply(r game.Result)` was a **value
-  receiver** (`internal/ui/game.go`). In `keyInput` (and every other
-  caller) `g.apply(...)` mutated a *discarded copy*. Keystroke results
-  (movement, fights, shops, events) never reached the visible model;
-  the screen only ever refreshed when the 2s `stateTick` re-pulled
-  fresh server state — hence exactly one visible frame per ~2s.
-- **Fix**: pointer receiver on `apply`, with a comment explaining the
-  trap. Every other suspect was exonerated with evidence (see below).
+  receiver** (`internal/ui/game.go`). Keystroke results never reached the
+  visible model; the screen only refreshed when the 2s `stateTick`
+  re-pulled server state.
+- **Fix**: pointer receiver on `apply` (still in place).
 
-### Verification
-- Key→frame latency over SSH into the container: **24–60 ms**
-  (previously 996–2001 ms, stair-stepping exactly with `stateTick`).
-  Probe: `tests/tmp/latency.exp` (guest gate → Join World → typed keys,
-  measures first matching frame).
-- expect tests/smoke/ui_smoke.exp — green (movement, inventory, wizard).
-- expect tests/smoke/auth_smoke.exp — green, now 4 paths.
-- go test ./... -count=1 — all packages pass.
+### Verification at the time
+- Key→frame latency over SSH into the container dropped to 24–60 ms.
+  The latency probe lived at `tests/tmp/latency.exp`; `tests/tmp/`
+  scratch artifacts are no longer in the tree — do not look for or wipe
+  them here.
+- `tests/smoke/ui_smoke.exp` and `tests/smoke/auth_smoke.exp` were green
+  (current smoke behavior is documented in `tests/TESTMAP.md`).
+- `go test ./... -count=1` passed at that point.
 
-### How the hunt got there (evidence, now stale but reusable)
-- `tests/perf_repro/mini` + `routerflow` cloned the stack and flowed
-  perfectly → the wish/bubbletea/router/Goto/Init shape was never the bug.
-- `tests/perf_repro/bigflow`: same stack with a 30-row altscreen frame
-  + FPS(30) + local key counter → keys rendered in ≤1 ms. Exonerated
-  output size, altscreen, FPS.
-- `DBGVHASH` (frame hash probes in GameScreen.View) showed the View ran
-  *instantly* on every key but returned an identical hash — the frame
-  content was stale, not delayed. That pointed at apply().
-- Debug instrumentation was fully removed after the finding; grep for
-  `DBG` in internal/ returns nothing.
+### How the hunt got there (historical evidence)
+- `tests/perf_repro/{mini,routerflow,bigflow}` cloned the stack and
+  exonerated the wish/bubbletea/router/Goto/Init shape, output size,
+  altscreen, and FPS. Those scratch mains and logs were deleted by the
+  WP-01 hygiene purge; they are not part of the current tree.
+- `DBGVHASH` frame-hash probes in `GameScreen.View` showed View ran
+  instantly but returned stale content, pointing at `apply()`. Debug
+  instrumentation was removed after the finding.
 
-## Also fixed this session (auth)
+## Auth fixes from that session
 
-1. **Accounts silently not persisting.** `NewRouterDirectGame` minted
-   into a throwaway `auth.NewAccounts(nil)` (memory), discarding the
-   docdb-backed `*auth.Accounts`. Wizard-created accounts vanished on
-   reconnect. The diag hook now takes the real accounts; production
-   wiring restored to `NewRouterWithAccounts` + `logging.Middleware()`.
-   `NewRouterDirectGame` remains as a documented test hook.
+1. **Accounts silently not persisting.** `NewRouterDirectGame` had
+   minted into a throwaway `auth.NewAccounts(nil)`. Production wiring now
+   uses the shared `*auth.Accounts`; `NewRouterDirectGame` remains a
+   documented test hook (with accounts injection). Later WP-10 auth-core
+   work added crypto/rand passwords, password policy, throttling,
+   atomic SetPassword, and per-session guest isolation (`Identity.IsGuest`,
+   `guest:<random>`).
 2. **Keyed SSH logins never reached the app.** A bare "none" accept
-   (`NoClientAuth: true`) ends the handshake before keys are offered —
-   every keyed connect arrived as "connected as guest". The older
-   `auto-account` smoke match was vacuous (it matched `guest`).
-   Fix: `NoClientAuthCallback` answers the none-probe with
-   `PartialSuccessError{Next: ...}` re-advertising two lanes in ONE
-   auth sequence:
+   ended the handshake before keys were offered. Fix:
+   `NoClientAuthCallback` answers the none-probe with
+   `PartialSuccessError{Next: ...}` re-advertising two lanes in ONE auth
+   sequence:
    - publickey (accept-all; key stashed in charm's
      `gliderlabs/ssh.PublicKey` permissions extension so
      `s.PublicKey()` works), and
    - keyboard-interactive (press-enter guest lane).
    Requires x/crypto ≥0.35 APIs; module is on v0.53.
-3. **Fingerprint steal on password login.** `AttachCredential` used to
-   ErrConflict when the SSH key already belonged to another account,
-   so password-login from a previously-keyed device failed with
-   "no such account". Now a proven password login MOVES the binding:
+3. **Fingerprint steal on password login.** A proven password login
+   from a previously-keyed device now MOVES the fingerprint binding:
    docdb `AttachCredential` strips the credential from the old account
-   inside the same tx and re-points the `cred:` index; the memory
-   mirror does the same (`stripCredentialLocked`).
+   inside the same transaction and re-points the `cred:` index; the
+   memory mirror does the same.
    - Unit: `internal/auth` `TestLoginStealsKeyBoundToAnotherAccount`.
-   - Integration: `internal/storage` (STORAGE_INTEGRATION=1) covers
-     same-owner re-attach idempotency + the steal strip/re-point.
-   - e2e: PATH 4 of the auth smoke (keyed login pulls the fp, next
-     keyed connect recalls the named account).
+   - Integration: `internal/storage` (`STORAGE_INTEGRATION=1`) covers
+     same-owner re-attach idempotency + steal strip/re-point using
+     isolated schemas.
+   - e2e: PATH 4 of `tests/smoke/auth_smoke.exp` (keyed login pulls the
+     fingerprint, next keyed connect recalls the named account).
 
-## Smoke ecology notes (flakes we learned to read)
+## Smoke ecology notes (still useful)
 
-- `ui_smoke.exp` movement is now **relative**: it waits out the
-  resize-regen burst, captures the settled spawn coords, then asserts
-  moving one tile is that coord ±1. The old hardcoded `49,14` broke
-  whenever the world re-landed under a different `regenCount`.
+- `ui_smoke.exp` movement is **relative**: it waits out the
+  resize/regen burst, captures the settled spawn coords, then asserts
+  moving one tile is that coord ±1. Hardcoded coordinates break across
+  seeds/regens.
 - Still flaky if run immediately after another smoke leaves a guest on
-  the spawn tile (<30s reap) or mid-regen — spacing runs ~40s+
-  (or restarting the container first) keeps them green.
-- **expect regex gotcha**: account names from the smoke are
-  `Kil<clock>` — capital K. `[a-z0-9-]+` does NOT match `K` in Tcl (it
-  does in some greps!) — use `[a-zA-Z0-9-]+` in expect patterns.
+  the spawn tile (<30s reap) or mid-regen — spacing runs ~40s+ (or
+  restarting the container first) keeps them green.
+- **expect regex gotcha**: account names from the smoke can start with a
+  capital `K`. `[a-z0-9-]+` does NOT match `K` in Tcl (it does in some
+  greps!) — use `[a-zA-Z0-9-]+` in expect patterns.
 - **down-scrolling through expect**: the one-time password must be
-  captured from its pane (the scoping in PATH 1), NOT from a `log_user
-  1` replay of the whole stream — terrain rows happily match the
-  password regex.
+  captured from its pane, NOT from a `log_user 1` replay of the whole
+  stream — terrain rows can match the password regex.
 
-## Uncommitted at session end
+## Historical snapshot (superseded — do not treat as uncommitted work)
 
-- Perf fix (ui/game.go apply receiver).
-- Auth: two-lane SSH auth (ssh/server.go), steal semantics
-  (storage/document.go + auth/accounts.go), DirectGame accounts fix
-  (ui/router.go), loginscreen focus fix.
-- Render-cache + debounced resize + world `version` (combat.go,
-  game.go, world.go).
-- Smokes: guest-gate handling + PATH 4 steal in auth_smoke; relative
-  movement in ui_smoke.
-- `docs/characters-proposal.md` (account→characters refactor draft)
-  and the in-chat world-persistence proposal (worlds/world_objects/
-  object_state/world_snapshots — not yet file'd).
-- KEPT as hooks/probes: `NewRouterDirectGame` (test hook),
-  `tests/perf_repro/` (mini, routerflow, bigflow, authcopy), and
-  `tests/tmp/` (scratch — safe to wipe; exp scripts reusable).
+At the end of that session the following were described as uncommitted:
+the perf fix, auth two-lane SSH + steal semantics + DirectGame accounts
+fix, render-cache/debounced-resize/world version changes, smoke updates,
+`docs/characters-proposal.md`, and retained hooks/probes
+(`NewRouterDirectGame`, `tests/perf_repro/`, `tests/tmp/`). Since then:
 
-## Tool-call surface (fresh — this session)
+- All of those code/docs changes were committed; the working tree is not
+  carrying that old session's patch.
+- `tests/perf_repro/` and `tests/tmp/` were removed by WP-01; there is
+  nothing there to wipe or reuse. `NewRouterDirectGame` remains as a
+  documented test hook.
+- World persistence Parts 1–4 (worlds/world_objects/object_state/
+  snapshots, loader/replay, authored tool verbs, restart replay) are
+  implemented and tested; see `tests/TESTMAP.md`.
 
-- `internal/game/events.go`: the harness/spice verbs —
-  `SpawnEnemyGroup(SpawnEnemyGroupSpec)`, `DespawnEnemy(id)`,
-  `Announce(text)`, readbacks `WorldSummary()` / `Enemies()`. All take
-  the world lock, validate/clamp, bump the render version. The old
-  `spawnEnemy` is now the random autoplay variant over the shared
-  `spawnEnemyAt(name, count, level, x, y)`.
-- `internal/httpapi/tools.go` + `server.go`: `NewRouter(gs)` and
-  `Run(ctx, cfg, gs)` now take the game server; routes:
-  `GET /api/world`, `GET /api/world/enemies`,
-  `POST /api/world/enemies {name,count,level,x?,y?}`,
-  `DELETE /api/world/enemies/{id}`, `POST /api/world/announce`.
-  main.go wires `gameServer` into httpapi (chi dropped in favor of the
-  stdlib mux — one less dep on the hot path).
-- Stored smokes: `tests/smokes` (`GAME_SMOKE_URL` = deployed contract
-  mode; standalone in-process fallback; `GAME_SMOKE_LIVE_ONLY=1` for CI).
-- World persistence **Part 1 landed** (`internal/storage/world.go` +
-  migration in postgres.go + `world_test.go`): `worlds` (unique name,
-  one-active invariant), `world_objects` (kind-validated upsert with
-  jsonb `tiles`/`data`, edit-by-id), `object_state` (upsert + cascade),
-  `world_snapshots` (latest-wins). All in `RelationalStore` interface.
-  JSON anchors are pointer-based in `SpawnEnemyGroupSpec` (nil = random
-  spot; anything else is an explicit anchor — fixes the tile(0,y)
-  collision). **Part 2 landed**: `NewServerWorld(WorldSpec)` loader +
-  resize-preserving replay in persist.go (terrain from record seed,
-  contents replayed per object; player reposition decoupled), main.go
-  boot prefers the active world row. Live-verified in the container
-  (smokeworld + ashfen raiders replayed from SQL). Still to land:
-  Part 3 harness tools beyond spawn/announce (villages, factions,
-  terrain edits at runtime), Part 4 write-through + snapshots.
+## Tool-call surface (as of that session; current state below)
 
-## Infrastructure gotchas (RECAP — still true)
+That session documented `internal/game/events.go` verbs
+`SpawnEnemyGroup(SpawnEnemyGroupSpec)`, `DespawnEnemy(id)`,
+`Announce(text)`, readbacks `WorldSummary()` / `Enemies()`, and an
+`internal/httpapi` surface with only world/enemies/announce routes.
 
-- The temporary ports are **SSH :2525**, **HTTP :8081** (2222/8080 blocked).
-- compose services: `gamemaster` + `postgres` (relational) + `docdb`
-  (jsonb document); DSNs via env `POSTGRES_DSN` / `DOCUMENT_DSN`;
-  storage tests gate `STORAGE_INTEGRATION=1`.
+Current state (check the source for the authoritative list):
+
+- `internal/httpapi`: `/healthz` is open; `/api/*` requires
+  `Authorization: Bearer $AIMUD_ADMIN_TOKEN` (constant-time compare) and
+  fails closed with 503 when the token is unset; default bind is
+  `127.0.0.1:8081` (`AIMUD_HTTP_ADDR`). Routes now include world summary,
+  enemies spawn/despawn, announce, objects `GET/POST/PATCH/DELETE`, and
+  `POST /terrain`; request timeouts/body limits/content-type checks and
+  token-redacting request logs were added.
+- Game/authoring surface: spawn/despawn/announce, authored world objects
+  (`PlaceObject`, `TerrainEdit`, `UpdateObject`, `RemoveObject`,
+  `Objects`), world summary/terrain, town/talk/stay/store systems, and
+  the durable GM event ring (`PeekReadout`/`PeekGMEvents`/`AckGMEvents`
+  plus legacy `DrainGMEvents`).
+- `cmd/app/server/main.go`: boots seed world or active persisted world
+  (`ActiveWorld` + `world_objects` replay), attaches the relational world
+  store and narr store, wires the docdb-backed accounts, and optionally
+  runs the two-stage harness with the generations ledger. Chi is still in
+  `go.mod` but HTTP routing uses the stdlib mux.
+
+## Infrastructure gotchas (recap — verify against current scripts)
+
+- Host ports are loopback-published by compose by default: **SSH
+  `127.0.0.1:2525`**, **HTTP admin `127.0.0.1:8081`**. DB ports are not
+  published by default; expose them only via a temporary loopback
+  override (`127.0.0.1:5432:5432` / `127.0.0.1:5433:5432`, never
+  `0.0.0.0`) or use `docker compose exec postgres psql ...`.
+- Compose requires an untracked repo-root `.env` with `POSTGRES_USER`,
+  `POSTGRES_PASSWORD`, `AIMUD_ADMIN_TOKEN` (no hardcoded credential
+  defaults in YAML). From `build/` pass `--env-file ../.env`; from repo
+  root `--env-file .env`. Services remain `gamemaster` + `postgres`
+  (relational) + `docdb` (jsonb documents); `POSTGRES_DSN`/`DOCUMENT_DSN`
+  are wired by compose on the private network.
+- Storage tests gate on `STORAGE_INTEGRATION=1` and now require explicit
+  DSNs with fail-fast isolation (per-run `wp19_test_*` schemas, DSN safety
+  guard, exact-schema cleanup) — never delete rows by broad name prefixes.
 - `docker compose -f build/compose.yaml up -d --build gamemaster` DOES
   rebuild; **`docker compose start` does NOT** — a bisect run with
-  `start` silently reused an old image and poisoned an afternoon.
-  ALWAYS `up -d --build` when binaries changed.
+  `start` silently reused an old image and poisoned an afternoon. Use
+  `build/deploy.sh`, which builds first, verifies image IDs, and
+  force-recreates gamemaster on mismatch. ALWAYS `up -d --build` when
+  binaries changed.
 - After container rebuilds: `ssh-keygen -R "[localhost]:2525"` or use
   `-o UserKnownHostsFile=/dev/null`.
-- `docker compose stop gamemaster` still leaves Docker Desktop holding
-  :2525/:8081 — a simultaneous `go run` fails with address-in-use.
-  Stop the container AND use a different port for the local variant,
-  or release the port first (kill the local listener).
-- Auth model: accounts keyed by name in the docdb with a credential
-  index (`cred:<type>:<id>` → account). Keyed SSH connections auto-mint
-  accounts (`grim-thistle-77`-style); verify is either-or (pubkey or
-  password-acked); password login from a keyed device now STEALS the
-  fingerprint (see above).
-- The world: dynamic dims (`worldState.ww/wh`) resized by
-  `CombatView.Resize` from the terminal size, debounced 150ms (one
-  regen per burst). `W_SEED` pins terrain creation; resize regenerates
-  with `W_SEED + regenCount` (deterministic per n; compose pins
-  `W_SEED=20260909`). NOTE: this regen re-spawns *existing* players —
-  a known wart; fold into the characters/world-persistence refactor.
-- Guest SSH gate: keyless connects now pass through one
+- `docker compose stop gamemaster` can leave Docker Desktop holding
+  :2525/:8081 — a simultaneous `go run` fails with address-in-use. Stop
+  the container AND use a different port for the local variant, or
+  release the port first.
+- Auth model: accounts keyed by name in the document backend with a
+  credential index (`cred:<type>:<id>` → account); keyed SSH connections
+  auto-mint accounts; verify is either-or (pubkey or password-acked);
+  password login from a keyed device STEALS the fingerprint; passwords
+  are crypto/rand-generated with policy/throttling; keyless guests get
+  unique per-session identities (`guest:<random>`).
+- The world is an unbounded chunked plane (32-tile chunks, deterministic
+  from seed + absolute coords). The served rect grows in whole chunks as
+  players roam; resize only grows the rect to fit a bigger terminal (a
+  smaller pane pans instead of regenerating); players keep their
+  positions and authored edits/gates replay. `W_SEED` pins seed-flow
+  terrain creation (compose pins `20260909`); persisted worlds boot from
+  their `worlds` row seed/content. (This replaces the old "resize
+  regenerates with `W_SEED + regenCount`" behavior described in earlier
+  revisions of this file.)
+- Guest SSH gate: keyless connects pass through one
   keyboard-interactive prompt ("press enter") before the landing —
-  smokes already handle it; interactive users see it once.
+  smokes handle it; interactive users see it once.

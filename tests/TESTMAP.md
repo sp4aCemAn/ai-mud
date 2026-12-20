@@ -2,491 +2,397 @@
 
 Go unit/integration tests sit inside their packages (Go requires the
 same package to reach unexported state); this folder collects the
-end-to-end scripts and the index. If a name here loses its file, grep
-the path — nothing is generated.
+end-to-end scripts, stored smokes, and the index. Paths and gates below
+reflect the current tree — if a name here loses its file, grep the path;
+nothing is generated.
+
+## Real gates
+
+From the repo root:
+
+    gofmt -l .                                   # must print nothing
+    go vet ./...
+    go build ./...
+    go test ./... -count=1                       # uncached; no DB/LLM needed
+    go test -race ./... -count=1                 # make test-race
+    STORAGE_INTEGRATION=1 go test ./internal/storage -count=1   # make test-storage
+    HARNESS_INTEGRATION=1 go test ./internal/harness -run Integration -v
+    go test ./tests/smokes -count=1              # standalone in-process smokes
+    GAME_SMOKE_LIVE_ONLY=1 GAME_SMOKE_URL=http://127.0.0.1:8081 \
+      AIMUD_ADMIN_TOKEN=... go test ./tests/smokes -count=1   # live contract
+
+Storage integration gate: with `STORAGE_INTEGRATION=1` the storage
+suite requires reachable Postgres targets and fails fast (never skips)
+on unreachable/guarded DSNs. It uses an isolated `wp19_test_*` schema per
+test/run (never the live schema, never broad name-prefix deletes) and
+accepts explicit DSN overrides `STORAGE_TEST_POSTGRES_DSN` /
+`STORAGE_TEST_DOCUMENT_DSN`; non-loopback hosts are refused unless
+`STORAGE_TEST_ALLOW_REMOTE_DSN=1` is explicitly set for a test-scoped
+database. `make test-storage` is the same gate; env defaults point at
+`localhost:5432`/`:5433`, so expose the compose DB ports via a temporary
+loopback override or set explicit DSNs.
+
+`build/dev.sh` scriptifies the loop: `gofmt -l .` (report-only; dirty
+files fail the script, they are not rewritten), `go vet ./...`,
+`go build ./...`, `go test ./... -count=1`, storage integration when
+compose `postgres`/`docdb` are running (loud warning + manual command
+when skipped), and smokes — live-contract against `127.0.0.1:8081` when
+`/healthz` answers, otherwise standalone. It reads the repo-root `.env`
+via compose `--env-file`.
+
+Smoke environment semantics (current tree):
+
+- `tests/smokes` standalone (no `GAME_SMOKE_URL`): spins an in-process
+  game + HTTP server on a loopback port with memory state and a fixed
+  test bearer token; no server or database needed.
+- Live-contract mode: `GAME_SMOKE_LIVE_ONLY=1 GAME_SMOKE_URL=http://127.0.0.1:8081`
+  targets the deployed server. The live client sends
+  `Authorization: Bearer $AIMUD_ADMIN_TOKEN`; export `AIMUD_ADMIN_TOKEN`
+  to match the server's configured token, since `/api/*` fails closed
+  without it. Current `smoketest.New` skips when `GAME_SMOKE_URL` is
+  unset (even with `GAME_SMOKE_LIVE_ONLY=1`) or when the URL is
+  unreachable; `LIVE_ONLY` forbids the standalone fallback, not skip.
+- Expect smokes (`tests/smoke/*.exp`) need a running SSH server on
+  `127.0.0.1:2525` (the compose stack); they are not Go tests.
 
 ## CI workflows: `.github/workflows/`
 
 | File | Trigger | Purpose |
 |---|---|---|
-| `linter.yaml` | push/PR to main | golangci-lint (binary `v2.13.1` — first go1.25-built line was `v2.4.0`; the old `v2.3.1` pin failed with "Go version go1.24 < targeted 1.25.0"). Actions pinned to commit SHAs. |
-| `ci.yml` | every push/PR | `build → vet → go test` unit job + a `storage-integration` job with real `postgres:17-alpine` service containers on both ports (schema migrations proven on a clean DB every push). |
-| `smoke.yml` | push to main, nightly, manual | builds + boots the compose stack, waits for `/healthz`, runs the stored smoke suite in deployed-contract mode (`GAME_SMOKE_LIVE_ONLY=1`), uploads `/api/world` dump + gamemaster logs on failure. |
-| `smoke-expect.yml` | push to main, manual | expect-based UX smokes (`ui_smoke.exp`, `auth_smoke.exp` — retry-once for the spawn-tile race); needs `expect` on the runner. |
-| `harness-mock.yml` | every push/PR | boots the real server on real DBs with the mock LLM (`tests/harness_mock` — the no-LLM degradation contract) + the full tool-contract suite. |
-| `nightly.yml` | cron 04:00, manual | `go test -race ./...` (with storage integration), `govulncheck`, and a live persisted-world round-trip: SQL-insert world + objects → restart → assert `/api/world` replay. |
+| `linter.yaml` | push/PR to main | golangci-lint action `v2.13.1` (matches the repo's Go 1.25 target; actions pinned to commit SHAs). |
+| `ci.yml` | every push/PR, manual | `unit` job: build, vet, `go test ./... -count=1`. `storage-integration` job: real `postgres:17-alpine` service containers for relational (host 5432) and docdb (host 5433), sets `STORAGE_INTEGRATION=1` + DSNs, runs the storage package. |
+| `smoke.yml` | push to main, nightly, manual | builds + boots the compose stack (`up -d --build`), waits for `/healthz`, runs `go test ./tests/smokes -count=1` in deployed-contract mode (`GAME_SMOKE_URL`, `GAME_SMOKE_LIVE_ONLY=1`), uploads `/api/world` snapshot + gamemaster logs on failure. |
+| `smoke-expect.yml` | push to main, manual | installs `expect`, boots compose, waits for SSH `2525`, runs `ui_smoke.exp` and `auth_smoke.exp` (retry-once for the spawn-tile race), captures gamemaster logs. |
+| `harness-mock.yml` | every push/PR, manual | service Postgres/docdb, boots the real server against `tests/harness_mock` (fixed OpenAI-compatible mock LLM), waits for `/healthz`, runs the live-contract smoke suite, uploads server/mock logs on failure. |
+| `nightly.yml` | cron 04:00, manual | `race` job (`go test -race ./... -count=1` with storage integration), `govulncheck`, and `fresh-world-replay`: SQL-insert a world + object, restart gamemaster, assert `/api/world` replays dims/content. |
 
-Supply-chain: all `uses:` pins are commit SHAs with the release tag as a comment; `.github/dependabot.yml` bumps the pins (and gomod/docker files) weekly.
+Supply-chain: `uses:` pins are commit SHAs with release tags in comments;
+`.github/dependabot.yml` bumps actions (weekly), gomod (weekly), and the
+Docker image in `build/gamemaster` (monthly).
 
 ## End-to-end: `tests/smoke/`
 
 | Script | What it drives |
 |---|---|
-| `ui_smoke.exp` | Full smoke against a running server on :2525 — both landing routes (Join World → auth narration → GameScreen, and the New Character wizard end-to-end incl. password reveal), movement (RELATIVE assert: waits out the resize-regen burst, captures settled spawn coords, then asserts `j` moves one step), pack open/close. Terminal pinned to `stty_init rows 30 columns 100`. Runs green on a fresh container; spacing repeated runs ~40s avoids the spawn-tile race. |
-| `auth_smoke.exp` | The auth loop end-to-end, 4 paths: (1) anonymous wizard → account mint → 25-char one-time password reveal (captured from the reveal pane, not the raw stream) → world entry; quit → log back in with name + captured password; (3) a real SSH key connect → auto-mint + `Play as` recall; (4) password login from the keyed device PULLS the fingerprint from the auto-account (steal), and the next keyed connect recalls the NAMED account. The keyed section mints its own throwaway key at `/tmp/ai_mud_smoke_key` if missing (nothing to install manually); keyless sections pass through the press-enter guest gate. |
+| `ui_smoke.exp` | Two SSH paths against `127.0.0.1:2525`: Join World → auth screen → GameScreen (stats visible), then relative movement (waits out resize/regen, captures settled spawn coords, asserts `j` moves one tile), pack open (`i`) shows placeholder content and closes (`esc`); and the New Character wizard (invalid-name rejection, valid name, class selection, confirm, one-time-password reveal). Terminal pinned to rows 30 / columns 100. |
+| `auth_smoke.exp` | Four auth paths: (1) anonymous wizard → account mint → 25-char one-time-password reveal captured from the reveal pane → world entry; (2) quit → log back in with name + captured password; (3) real SSH key connect → auto-mint → `Play as` recall; (4) password login from a keyed device pulls the fingerprint binding to the named account, and the next keyed connect recalls that account. Mints its throwaway key at `/tmp/ai_mud_smoke_key` if missing. |
 
-Run it:
+Run them against a live stack:
 
     expect tests/smoke/ui_smoke.exp
     expect tests/smoke/auth_smoke.exp
 
 Helpers the smokes rely on:
 
-- keyless connects hit one keyboard-interactive prompt ("press enter to
-  continue" → "user name") before the landing — both smokes handle it.
-- The container must be rebuilt with
-  `docker compose -f build/compose.yaml up -d --build gamemaster`
-  (`compose start` silently reuses the old image — smoke poisons).
-- expect patterns must use `[a-zA-Z0-9-]+`: account names like
-  `Kil1789…` start with a capital `K`, and Tcl's `[a-z0-9-]` won't match.
+- Keyless connects pass through one keyboard-interactive prompt ("press
+  enter to continue") and a "user name" prompt before the landing; both
+  scripts handle the guest gate.
+- Rebuild with a real materialization when the image changed:
+  `docker compose --env-file .env -f build/compose.yaml up -d --build gamemaster`
+  from the repo root (or `--env-file ../.env` from `build/`). Compose
+  expects repo-root `.env` with `POSTGRES_USER`, `POSTGRES_PASSWORD`,
+  `AIMUD_ADMIN_TOKEN`; `compose start` silently reuses the old image.
+- Expect patterns must use `[a-zA-Z0-9-]+`: account names can start with
+  a capital (e.g. `Kil…`), and Tcl's `[a-z0-9-]` will not match it.
+- Spacing the two smokes (~40s+) or restarting the container avoids the
+  known flake where a previous guest still holds the spawn tile during
+  the <30s reap window.
 
-## Perf probes: `tests/perf_repro/`
-
-| Dir | What it proved |
-|---|---|
-| `mini/` | Standalone wish+bubbletea tick server — the stack flows fine over SSH. |
-| `routerflow/` | Clone of the router shape (landing → auth → game, 2s state ticks) with altscreen + FPS — flowed perfectly: the router/Goto/Init plumbing was exonerated in the 2s-frame hunt. |
-| `bigflow/` | Same stack with a full-size altscreen frame + FPS(30) + key-driven counter — keys rendered ≤1 ms over SSH, exonerating output size/altscreen/FPS. Env toggles: `ALTSC=1 FPS=30 BIG=1`. The 2s bug was later pinned to `GameScreen.apply`'s value receiver (pointer receiver now); this repro shows exactly the shape that would have caught it. |
-| `logs/`, `authcopy/` | Capture logs from the hunt. |
-
-`tests/tmp/` — scratch debug artifacts (server logs, one-off expect
-probes: `latency.exp` measures key→frame over SSH; `retuser_all.exp`/
-`ret_steal.exp` were the working drafts of the steal smoke). Safe to
-wipe; nothing product depends on it.
-
-## World persistence (Part 2: loader)
-
-- `internal/game/persist.go`: `NewServerWorld(WorldSpec)` boots terrain
-  from the record's seed and replays authored `world_objects`
-  (enemy_groups placed with payload stats, the first village/merchant
-  row takes the merchant/keeper dot, kind=edit rows patch terrain
-  glyphs post-regen). Resize regenerates terrain from the SAME record
-  seed and replays content — players are no longer repositioned unless
-  their tile drowned; the render version never rewinds (caches key on
-  it).
-- `cmd/app/server/main.go`: boot prefers the persisted world row —
-  `ActiveWorld` → load → replace the seed-env world; no active world →
-  classic `W_SEED` flow.
-- Verified live: a row in `worlds` + two `world_objects` came up as the
-  served world after restart (`/api/world` shows `spawnX=49 enemyCount=1
-  version=3`), and the deploy contract suite + both SSH smokes stayed
-  green.
-- Tests: `internal/game/persist_test.go` (content replay, merchant
-  placement, resize round-trips).
-
-## World persistence (Part 3: tool surface)
-
-- `internal/game/tools.go`: the place/edit/remove verbs —
-  `PlaceObject` / `TerrainEdit` / `UpdateObject` / `RemoveObject` /
-  `Objects(kinds…)`. A row is written through `WorldStore` FIRST
-  (source of truth) then applied live (`applyObject`); fields live in
-  the Server (`objects` list, `wstore`, negative `nextEphemeral` ids in
-  memory mode so patch/remove stay addressable without SQL).
-- Guarantees baked in: anchors re-validated at tool time (in-bounds,
-  walkable; edits skip the anchor check and carry `{x,y,g}` deltas);
-  an anchor-less placement lands on a region spot and STILL records its
-  real coords on the row (`row.HomeX/HomeY` set after landing).
-  Removal is idempotent: an already-gone row doesn't block dropping
-  the live form, and a second call is a clean not-found. `Resize`/boot
-  replay the tool rows like any authored content.
-- `events.go` reconciliation: `SpawnEnemyGroup` writes its row too
-  (payload `{count,level}`), and `DespawnEnemy` drops the authored row
-  with the live group — restarts/resize replays keep tool content.
-- HTTP (all under `/api/world`, in `internal/httpapi/tools.go`):
-  `GET/POST /objects`, `PATCH/DELETE /objects/{id}`,
-  `POST /terrain {name, tiles:[{x,y,g}]}`.
-- `cmd/app/server/main.go`: `AttachWorldStore(store.Relational, w.ID)`
-  after the loader — memory mode (no DB) keeps tools live-only.
-- Verified live (committed-smoke envs): real-DB write-through with
-  correct home coords, restart round-trip (tool rows replay), SQL-side
-  delete then tool DELETE reconciles without a restart.
-- Tests: `internal/game/tools_test.go` (fake store: place/apply,
-  terrain edit replay after resize, update+remove round-trip with
-  no-double-free, bad-spec rejections, seed-flow stays memory-only) and
-  the API smokes in `tests/smokes/` (see below).
-
-## Camera (viewport windowing)
-
-- `internal/ui/game.go`: the field pane is a **camera window** into the
-  world, not the whole world. `camX/camY` is the window's top-left; it
-  pans only when the player walks out of a `camPad=3` dead-zone next to
-  a viewport edge (lazy — never hard-centered, minimal repaint churn),
-  clamped to `[0, W-vw] × [0, H-vh]`. Worlds smaller than the pane drop
-  back to today's full-block render (cam pinned at 0,0).
-- The terrain cache keys on **(version, camX, camY, paneW, paneH)** —
-  a pan or pane change re-cuts the slice, a plain move only splices
-  `@` on top (same per-frame cost as before). Enemy dots `x` and the
-  merchant `$` now bake into the cached slice (WorldView's `Dots`,
-  previously produced but never composited).
-- Resize decoupling: the world only **grows** to fit a bigger pane
-  (`c.Resize(max(field, curW))`); a smaller pane keeps the world and
-  pans. Persisted worlds (98×25 live right now) render windowed on
-  small terminals instead of being regenerated to fit.
-- Tests: `TestCameraPansWithPlayer` (pan on leaving the dead zone,
-  wall-clamp ride, lazy mid-pane non-pan, ride-back on the west wall),
-  `TestCameraSmallWorldStaysPut` (fully visible world never pans),
-  `TestCameraFieldRendersDots` (enemy dot visible in the slice).
-
-## Infinite world (chunked plane)
-
-- `internal/game/terrain.go`: the world is now an **unbounded plane of
-  chunks** (`chunkSize=32`). Every tile is a pure function of
-  (world seed, absolute coords) — splitmix64 hash noise + bilinear
-  coarse lattice (one value per 2×2 tiles) + the same Gaussian blur
-  passes and `heightGlyph` thresholds the finite board used. No order
-  dependence: chunk N looks identical whenever it's generated, so
-  absorbs never take seams apart.
-- `internal/game/grow.go`: `absorbInto(nx, ny, dx, dy)` grows the served rect
-  in whole chunks per direction. Absolute coordinates NEVER shift (the
-  rect moves around the world); preserved tiles are copied verbatim;
-  authored terrain edits re-apply on top; the region recomputes to ABS
-  (local + origin). The world never shrinks. **Beach guarantee**: a
-  landing beach (±2 around the walker's row/col) is forced to land
-  through the ENTIRE fresh band along the step direction — chunk-gen
-  ocean wall at the seam can no longer pin a walker. **Spawn ring**:
-  `landSpawnRing()` runs at EVERY boot path (seed-env, persisted,
-  resize-grown) and forces the spawn's 4-neighborhood walkable — the
-  centroid pick can land on a 1-tile tongue fenced by lake, which
-  blocked the first step of the SSH movement smoke deterministically.
-- `internal/game/inf_roam_test.go`: `TestAbsorbBeach` pins the seam
-  beach for seeds {1, 42, 20260909, 7727}; natural water inside the
-  old rect stays legal terrain (oceans can still exist — roams can be
-  legitimately blocked inside a rect, just not seam-pinned).
-- `internal/game/player.go`: movement no longer clamps to edges —
-  walking past the rect calls `absorbInto` first, then walks (water
-  still blocks). `TestMoveExploresPastOldBounds` pins roam behavior.
-- `internal/game/combat.go`: `worldState` gained `wx0/wy0` (ABS of
-  `tiles[0][0]`), `seed`, `chunks` (genChunk memo), `flat` (debug).
-  `World` snapshots gained `OriginX/OriginY`; `WorldSummary` still
-  reports the current span.
-- `internal/game/persist.go`: `spawnWorldBase(seed,…)` boots any world
-  through `genBoard` — the base rect is a slice of the same plane, so
-  persisted and seed-env worlds share one generator. `genTerrain` and
-  the resize terrain ladder are retired; `Resize` only ever GROWS the
-  rect (`regenWorld` keeps player positions; content replays via
-  edits). `applyTerrainEdit` is origin-aware.
-- `internal/ui/game.go`: `panCamera` works in ABSOLUTE coords now
-  (clamp `[OriginX, OriginX+W-vw]`); `worldGlyph` translates absolute
-  → rect-local rows — **and no longer fills `'·'` for `x < 0`** (that
-  finite-era leftover guard painted a uniform forest wall over every
-  negative-absolute column west of the seam; negative coords are legal
-  now, only the rect-local bounds decide filler). **Row-width
-  normalization** in `buildField`: wide glyphs paint two cells, so
-  every row is padded to the pane's cell count — lipgloss's per-row
-  centering no longer jitters the map when a wide glyph scrolls past.
-- Verified live: deployed container boots the persisted world (120×60
-  span served), `ui_smoke.exp` + deployed contract suite green.
-- Tests: `TestMoveExploresPastOldBounds` (east+north roam, world grew),
-  camera suite rides grew bounds, smoke suites green un-touched.
-
-## Towns (slice 2: nested rooms)
-
-- `internal/game/town.go`: towns are **nested coordinate spaces** built
-  from one authored `village` `world_objects` row (seeded `townRows`
-  registry at boot replay; the lazy `TownState` builds on first entry
-  and stays warm). `buildTown`: walled rect clamped from the row's
-  `radius` (never resized), a doorway pair on the west rim (Exit on the
-  rim painted `=`, Entry one inside, both land-forced), the row's
-  `data.npcs` roster projected to walkable `npc_town` dots.
-- `internal/game/player.go`: `Player.townRef` (townID + return coords)
-  — **per-player nesting**, no global swap: many players share a town's
-  read-only grid, `lockedInteract` dispatches through the town walk and
-  the world's `町` step enters only when a village row CLAIMS that tile
-  (an unclaimed 町 stays walkable paint, slice 1 semantics intact).
-- Exit: only by walking the doorway tile (walk-only; no key-quit).
-  Death resets the ref (towns aren't respawn anchors). WorldView (and
-  every Result payload via `currentWorld`) serves the TOWN rect for
-  town players; co-present players composite as `player_town` dots
-  (`+`), town NPCs as `npc_town` (`☺`).
-- `WorldSummary(fp)` gained `inTown/townId/townName` (the `/api/world`
-  readback scopes by `?fp`), the harness's "who's nested where" view.
-- Tests: `town_test.go` (deterministic layout + roster projection,
-  enter→exit round-trip restoring EXACT world coords, co-presence dot
-  + anti-stacking, fight-pin blocks entering); `TestTownEnterExitRoundtripPlacedFromTool`
-  guards the tool-path gap — **runtime-placed villages register and
-  paint their 町 door intrinsically** (`paintGate`, re-landed at every
-  boot replay too), so a village row is its own door without a second
-  authoring edit; `TestGatesSurviveGrowth` pins doors surviving the
-  absorb rebuild (the ghost: boot-painted doors vanished when the
-  plane grew).
-
-## Slice 3: NPC talks + quests (in `internal/game/talk.go`)
-
-- Bumping a town NPC opens a **talk session** (`Server.talks` keyed by
-  fingerprint; the Result channel mirrors fights/shops — `Result.Talk`
-  plus the quest book). Lines resolve: **docdb** (`narr:<world>:<town>:<npc>`
-  documents via `NarrStore`/`PutNarrDoc`/`NarrDocByKey`; main.go wires
-  `store.Document`) → the row payload's per-NPC `convo` entries → the
-  **canned pool** (`cannedConvo`, role-flavored — the never-blocking
-  degradation layer).
-- UI: `g.talk` mirrors the session; the overlay shows the line +
-  `[enter] next (n/m) · esc walk away`; the last line may carry a
-  quest → the grant lands on the close.
-- **Bounties**: `Player.quests` tracks kill-targets; `questKill` hooks
-  the combat kill site (progress `n/m` events, completion pays
-  coins+xp with level progression through `checkLevel`); one copy per
-  title, only matching target names progress.
-- Tests: `talk_test.go` — canned fallback flow, payload convo quest
-  grant, kill progress/complete with no stray-kill pollution, and
-  docdb overrides the payload (fake store). `TestUIDrivesTownDoor`
-  (ui) still drives the real door path through the full pane stack.
-
-## Slice 4: the innkeeper's stay (`internal/game/stay.go`)
-
-- Bumping an **innkeep** NPC opens the **standing menu** — no coin moves
-  yet: the offer (`Stay.Offer`) shows `a bed takes 5 coins — [enter]
-  sleep · [esc] decline`. **[enter]** buys the stay (**5 coins up
-  front**), **[esc] declines — nothing was ever spent**. A player short
-  on coin keeps nothing (the offer closes with the "you're short"
-  line). Taking ANY step clears a standing offer.
-- The bought stay runs the sleep sequence on the game tick — a staged
-  line every ~2s (5 stages over ~10s, `stayLines` + the opener), then a
-  full HP/mana restore. Movement is PINNED while asleep
-  (`sleepingLocked`); `esc` cancels mid-sleep (`stay-cancel`) — the
-  coins stay spent (the bed was taken), no partial heal.
-- State mirrors through `Result.Stay` (`stayMirror`: the running sleep
-  wins over the standing offer; the UI's `g.stay` overlay branches on
-  `Offer`), cleared server-side on heal/cancel; `Leave` cleans both.
-- Tests: `stay_test.go` — the full sequence through the real tick
-  (charge → pinned movement → heal to max), the early-ESC path (no
-  heal, movement unpinned), and `TestInnkeepBumpBuysTheStay` (the real
-  bump dispatch: innkeep opens the standing menu not the talk; accept
-  charges; decline never spends; a step dismisses the menu).
-
-## Slice 5: the item registry + the town store (`internal/game/item.go`, `store.go`)
-
-- **Item registry** (`item.go`): one `ItemSpec` shape (`id/name/desc/price/kind/effect/inv`),
-  a **global list** (`globalItems` — the four wander-cart goods, ids like
-  `potion:dark`), plus **town-local items** merged from the village row's
-  `data.items`. The namespace rule is **no-collision**: local ids MUST
-  be `<town>:<thing>`; a wrong prefix is rejected at tool time
-  (`validateVillageData`, wired into `PlaceObject` + `UpdateObject` —
-  a 400-equivalent error), so nothing ever shadows. `buildTown` merges
-  local specs into the catalog and drops unknown refs with a WARN
-  (a GM typo never blocks a town).
-- **Unified public stores** (`store.go`): ONE `Store` type + ONE shared
-  buy path (`buyFrom` → registry-resolved specs, the old `switch` index
-  buy retired). The boolean per-player `w.shops` flag is retired —
-  `Server.stores map[key]*Store` is keyed by the **store** (public area:
-  many players browse the same counter concurrently; buys stay
-  per-fingerprint) and `Server.storeOf[fp]` holds each player's one
-  browsing ref. The world merchant taps the global list; the town
-  storekeep bumps through `inTownInteract`'s role dispatch
-  (innkeep → stay · loaded storekeep → counter · everyone else · talk).
-  Stores are lazy-built once per counter; clearing = esc (`close`) or
-  any step leaving the counter tile (same rule as the standing stay
-  offer).
-- Dot-broker: the storekeep **Dot carries `Wares []string`** — the dot
-  IS the broker; buildTown lifts the row refs onto it and the open
-  counters materialize from the touched dot (`tshopFor`).
-- **Narration commits** (`internal/storage/world.go` `NarrCommits`):
-  lore edits are APPEND-ONLY revisions in the relational
-  `narr_revisions` table (`rev = tip+1`, `base_rev` links the chain;
-  tip read returns the newest payload; nothing overwrites). The village
-  row's authored `convo` seeds revision 1 on first talk (`seedNarr`),
-  every later harness commit builds on top; restart replays the chain
-  from the world record (nothing "goes hot"). main.go wires
-  `storage.NewNarrCommits(store.Relational, w.ID)` — the docdb table
-  stays free (accounts only).
-- Tests: `tstore_test.go` (authored wares counter + local-item
-  resolution, empty-counter falls to talk, two players browse the same
-  public counter while buys stay per-fingerprint, namespace rejection
-  at tool time); `world_test.go` purchase suite rides the refactor
-  unchanged; storage `TestIntegrationNarrCommits` (real DB: tip read,
-  chain ordering, base_rev link, world-cascade) — gated
-  `STORAGE_INTEGRATION=1`; ui `TestUIStoreOverlayInTown` (the full pane
-  stack, door oracle pattern: place village → door step → storekeep
-  bump → the mounted overlay with global + local lines).
-- Registered smokes: `town_store_authored_counter` (row surface:
-  place village with `items`/`wares` and read it back) +
-  `town_store_namespace_rejected` (unprefixed local item → 400).
-  NOTE: the buy itself is SSH/UI-only — the HTTP surface has no play
-  path; authoring/readback is what the deployed contract checks.
-- **Polish pass (slice 5.5) gotchas charted**: a tool PATCH to a
-  village row RETIRES its `town:*` counters (`registerTown` →
-  `dropTownStores`;.RemoveObject sweeps too) — the stale counter never
-  outlives the row. Death (`respawn`) clears the browsing ref and any
-  standing stay offer. The pack's potion order is DERIVED from the
-  registry (`PackPotions` — no hidden shadow list). Gear with an
-  unresolvable effect is refused with the vendor voice and the coin
-  returned (`tstore_test` pins — no silent no-op buys). The UI's
-  shop mirror hardens: a Result with a nil Shop unmounts the overlay
-  (`TestUIStoreOverlayUnmountsOnClose` — esc + no stale resurrection).
-- **Door-squatting rule (bug hot-fixed)**: an enemy dot on a
-  town-claimed 町 composites OVER the gate glyph — the door renders as
-  the enemy `'x'` while its tile data stays honest 町 (stepping still
-  enters, the map lies). Tool-time reject now: a hostile anchor on any
-  claimed gate is a 400 (`PlaceObject` checks `tileAt == tileGate &&
-  townAt != 0`); boot replay projects pre-dating rows off
-  (`persist.go` enemy pass). Smokes: `door_tile_rejects_hostile_anchor`
-  + in-package `TestDoorTileRejectsHostileAnchor`.
-
-## Stored API-level smokes: `tests/smokes/`
+## Stored API-level smokes: `tests/smokes/` + `tests/smoketest/`
 
 | File | What it drives |
 |---|---|
-| `suite_test.go` | `TestSmokeSuite` — registered scenarios against the tool-call surface of the HTTP API (`/api/world/*`): world summary sanity, tool-spawn a hostile group and read it back (name/count/level + bounds), announce, despawn round-trip; Part 3 authored placements: place readback (`place_object_readback`), terrain `POST /terrain` glyph rows + bad-payload 400 (`terrain_edit_applies`), `PATCH` update (`patch_update_replays`), `DELETE` remove + idempotent second removal (`remove_object_roundtrip`); Slice 5: `town_store_authored_counter`, `town_store_namespace_rejected` (row-authoring surface only — the buy is SSH/UI-only). |
-| `smoketest/` (framework) | `Env` client: targets a live deployed server when `GAME_SMOKE_URL` is set (contract mode — smoke what's deployed), otherwise spins an in-process standalone stack (game + httpapi, memory accounts). `GAME_SMOKE_LIVE_ONLY=1` forbids the standalone path. This is the home of future *stored* smokes — whenever a feature lands, register a smoke here rather than writing another ad-hoc expect script. SSH-level smokes stay in `tests/smoke/*.exp`. |
+| `tests/smokes/suite_test.go` | `TestSmokeSuite` — registered scenarios against the HTTP tool surface (`/api/world/*`): world summary/health sanity, spawn readback (`spawn_group_reflcts_world` registry spelling), announce, despawn, persisted-world version readback; authored placements: object place readback, terrain glyph patch + bad-payload 400, PATCH update readback, DELETE remove + idempotent 404; slice 5: `town_store_authored_counter` (author village row with items/wares, read back, remove own row), `town_store_namespace_rejected` (unprefixed local item → 400), `door_tile_rejects_hostile_anchor` (hostile group on a village door → 400, self-sufficient village row cleanup). |
+| `tests/smokes/helpers.go` | Readback/spawn/place helpers shared by scenarios (`worldEnemies`, `spawnRef`, `worldObjects`, `placeObject`, generic id formatting). |
+| `tests/smoketest/env.go` | `Env` client: live deployed server when `GAME_SMOKE_URL` is set, otherwise an in-process standalone game + httpapi stack with memory state and fixed test token; `GAME_SMOKE_LIVE_ONLY=1` disables the standalone path (see gate semantics above). Sends `AIMUD_ADMIN_TOKEN` as bearer auth in live mode, waits for `/healthz`, supports expected-status assertions. SSH-level smokes stay in `tests/smoke/*.exp`. |
+| `tests/harness_mock/main.go` | Tiny OpenAI-compatible mock (`GET /v1/models`, `POST /v1/chat/completions`) used by `harness-mock.yml` to boot the real server + harness without a model. |
 
-Run it:
+Run the stored smokes:
 
-    go test ./tests/smokes -count=1                                # standalone, no server needed
-    GAME_SMOKE_LIVE_ONLY=1 GAME_SMOKE_URL=http://127.0.0.1:8081 go test ./tests/smokes -count=1
+    go test ./tests/smokes -count=1
+    GAME_SMOKE_LIVE_ONLY=1 GAME_SMOKE_URL=http://127.0.0.1:8081 \
+      AIMUD_ADMIN_TOKEN=... go test ./tests/smokes -count=1
 
 ## Go tests (in-package, committed where the code lives)
 
 | File | Package | Covers |
 |---|---|---|
-| `internal/game/player_test.go` | game | join idempotency per fingerprint, spawn placement, world-bound clamps, unknown-player moves, stale reaper, Leave |
-| `internal/game/persist_test.go` | game | Part 2 loader: authored content replay (enemy stats, merchant dot from a hostile-terrain anchor, summary agreement), resize replay round-trips |
-| `internal/game/tools_test.go` | game | Part 3 verbs against a fake store: place+apply with row write-through, first-friendly-takes-dot, terrain edit + post-resize glyph replay, update/remove round-trip (no double-free on re-run), bad-spec rejections (unknown kind, no name, out-of-bounds/water anchor), seed-flow stays memory-only with negative ephemeral ids |
-| `internal/game/world_test.go` | game | terrain generation: main-region reachability over 30 seeds (the no-dead-ends guarantee), water blocking + events, fight lifecycle (bump→fight→kill→loot), death→respawn with purse split, store purchase + close, tick regen |
-| `internal/game/tstore_test.go` | game | Slice 5: authored wares counter (global + namespaced local refs resolved on the bumped dot), empty counter falls to the talk pool, public-counter concurrency (two players browse one counter; buys stay per-fingerprint), tool-time namespace rejection |
-| `internal/auth/auth_test.go` | auth | templated Provider seam (lookup/create/idempotency), fingerprint derivation, JSON stop-gap store (atomic file writes, key lookup) |
-| `internal/auth/accounts_test.go` | auth | memory-mode accounts: auto-account minting, password check, credential conflicts; **`TestLoginStealsKeyBoundToAnotherAccount`** — password login from a device whose fp is bound elsewhere moves the binding (old account stripped, index re-pointed) |
-| `internal/storage/storage_test.go` | storage | integration vs real containers (gate `STORAGE_INTEGRATION=1`): generations table round-trip, account CRUD incl. credential conflicts + rename reindexing, same-owner re-attach idempotency, the fp-steal (old account stripped, index re-pointed), unverified reaper list |
-| `internal/storage/world_test.go` | storage | integration (`STORAGE_INTEGRATION=1`): world-persistence Part 1 — `worlds` CRUD (name conflict, one-active invariant, cascade deletes), `world_objects` insert/edit/list-by-kind with jsonb payloads, `object_state` upsert + cascade on object delete, `world_snapshots` (save two, latest-wins, delete-rolls-back) |
-| `internal/harness/client_test.go` | harness | OpenAI-compatible client against a stubbed server |
-| `internal/ui/ui_test.go` | ui | the full user loop: router FSM navigation, route-A auth narration → GameScreen, wizard walk (name validation, class select, confirm, reveal step), movement incl. overlay focus isolation, view render smoke |
+| `internal/auth/auth_test.go` | auth | SSH fingerprint derivation (`Fingerprint` nil/key) and guest-key prefix detection (`IsGuestKey`). |
+| `internal/auth/accounts_test.go` | auth | Account core: auto-account minting + crypto-random passwords, unique per-session guest identities (`guest:<random>`), login/verify/rename/set-password/ack atomic flows, password policy, login backoff/throttle (per-account/per-source, bounded memory/decay, env config), concurrent verified identify/login, single-hash atomic SetPassword, key-steal on password login, guest never attaches guest key. |
+| `internal/game/combat_test.go` | game | Shared-enemy kill pays reward once total, stale/dead enemy fight pays no reward, open fight ignores missing/dead enemy. |
+| `internal/game/concurrency_test.go` | game | Fake slow world/narr stores: authoring/narr I/O off `playersMu`, bounded timeout returns promptly, broadcast blocked writer doesn't block attach/detach, detach keeps newer session, resize clears invalid fights, concurrent resize/reads and mixed game operations are race/deadlock clean, attach narr store concurrent with talk. |
+| `internal/game/events_test.go` | game | `SpawnEnemyGroup` validation/clamps, anchored + random walkable placement, water-anchor rejection + dry replacement, `Announce`/`WorldSummary`, despawn during fight clears fight. |
+| `internal/game/frontier_test.go` | game | Late/absorbed chunk settlement cap + despawn release, frontier spot exclusions (players/NPCs/enemies/gates), GM spawn defer/past-cap determinism + occupancy, GM raise village collision suffix/cap, deterministic safe GM name/payload, deterministic village roster, debug flatten resets state and debug hooks return copies, concurrent debug-hook race safety. |
+| `internal/game/gm_test.go` | game | GM roundup ring cap/overflow, Observe non-deadlock, town cards, announce rune-safe 200-byte cap, location-bearing announce, spawn clamps/announce, raise village + spawn tracking copy, frontier chunk visit wakes GM, frontier spots ride settled deck. |
+| `internal/game/grant_lock_test.go` | game | Town view unknown fallback without deadlock, town removed while inside returns player cleanly, stale fight after enemy removal clears, lock helper coverage, concurrent town views race-safe. |
+| `internal/game/item_test.go` | game | Item effect bounds, apply-effect clamping, village item-spec validation bounds, per-server registry isolation/read defense, pack potion order/use consistency, registry concurrent access race safety. |
+| `internal/game/persist_test.go` | game | World loader/replay: authored enemy/merchant/edit rows, spawn never water, resize/growth keeps persisted content, replay during fight preserves live enemy IDs, village gate survives terrain edit, replay order determinism, negative anchors + terrain edits, extreme dims clamped, malformed rows/spawn safe. |
+| `internal/game/player_test.go` | game | Join idempotency/spawn/stats, roam past old bounds grows world, unknown-player moves, stale reaper, Leave, copyPlayer deep copies, Leave/reap/respawn overlay+townRef cleanup, command refreshes lastSeen, join takeover cleanup, Result independent copies, invalid deltas / out-of-range buy-use args rejected, concurrent lifecycle. |
+| `internal/game/stay_test.go` | game | Inn stay flow: charge → pinned sleep ticks → full heal, early cancel, innkeep bump dispatch, accept uses offer cost once, insufficient/stale/mismatched rejection, per-stay stage timing, cancel clears offer/stay, gating blocks commands/movement, town removal mid-sleep doesn't heal, authored `stay_cost` parsing/clamping/offer use. |
+| `internal/game/store_test.go` | game | Economy/store: negative price adds no coins, nil inventory/stacking, per-server isolated catalogs, concurrent catalog reads, global + local potion buy/drop/use consistency, persisted invalid village items skipped on replay, unsupported gear refused/refunded, pitch copy lines. |
+| `internal/game/talk_test.go` | game | Talk/quests: canned fallback, payload convo quest grant, kill progress/completion, docdb narration override, quest bounds/whitelist/negative rejection, duplicate/active/done/log cap, empty lines/open guards, seed policy preserves existing narration + error handling, bump/command dispatch, close/done flow. |
+| `internal/game/testutil_test.go` | game | Shared deterministic test helpers/fixtures (fixed-seed servers, flattened world, cradlehold/supplyhold rows, town joins). |
+| `internal/game/text_test.go` | game | Sanitization/names: control/ANSI stripping + truncation, rune-safe truncate, valid display names, announce sanitize/cap, spawn/place/terrain/village name validation, talk/quest sanitization, GM village name validation. |
+| `internal/game/tools_test.go` | game | Authoring verbs against fake store: place/persist/apply, terrain edit, update/remove round-trip, bad-spec rejection, seed flow memory-only, asymmetric anchor rejection, village removal/update frees player + clears overlays, update/remove enemy during fight clears stale fights, village item validation + roster/quest bounds, village-on-village rejection, kind-transition cleanup. |
+| `internal/game/town_test.go` | game | Town layout/doors/roster, enter/exit round-trip, co-presence + fight block, enter blocked mid-fight, tool-placed village door, gates survive growth, collision-safe monotonic/state-sensitive town versions, roster cap/dedupe/bounds, malformed payload/huge radius safety, free-spot fallback, player spreading, refresh/drop clears town state, doorway exit/vanish clears overlays, deterministic `townAt` on anchor collision, refresh assigns fresh version. |
+| `internal/game/tstore_test.go` | game | Town store: authored wares resolution, empty counter falls to talk, public-counter sessions keyed per store with per-player buys, namespace rejection, PATCH refreshes counter, unsortable gear refused, hostile anchor on door tile rejected. |
+| `internal/game/world_test.go` | game | Terrain reachability over 30 seeds, water blocking, fight lifecycle, death/respawn, store purchase, tick regen, memory-mode growth preserves edits/gates, all-water spawn fallback/landSpawnRing, region prefers spawn component, diagonal growth fresh band, huge growth clamp, terrain determinism across negative seams + chunk cache eviction, ragged blurPass guards, runtime negative terrain edit. |
+| `internal/harness/client_test.go` | harness | OpenAI-compatible client against httptest stub: endpoints, server errors, usage capture, temperature 0 serialization, bounded retries on transient statuses/timeouts/context cancel, oversized response rejection, sanitized URL logging/secrets, config defaults/env overrides/validation/bounds/cooldown. |
+| `internal/harness/config_test.go` | harness | Repo `configs/harness.yaml` matches documented defaults/fields/comments, omitted-field defaults, env override precedence + validation ordering, validation errors, tool schema bounds match loop/game rails. |
+| `internal/harness/integration_test.go` | harness | Real OpenAI-compatible endpoint check (models + chat) gated by `HARNESS_INTEGRATION=1`; skipped otherwise. |
+| `internal/harness/loop_test.go` | harness | Scripted two-stage loop: parse/announce, prose-noise no-op, tolerant action parse, two-stage persona→tool_calls apply, event durability on model failure/context cancel, legacy Observe fallback, empty tool_calls → parseActions fallback, interpreter provider defaults/separate key, tool-name type enforcement/whitelist, maxActions cap, prompt-injection escaping/truncation, ledger interpreter model usage, token budget skips interpreter, real-server Peek/Ack. |
+| `internal/httpapi/server_test.go` | httpapi | Healthz open, default config/env parsing, bearer auth matrix (401), fail-closed 503 without token, valid token works, nil game server fails closed, request hardening (content-type/body/method/path/oversize), strict path IDs, server timeouts, request logging omits tokens, world summary, spawn/despawn, announce, object/terrain tool routes. |
+| `internal/storage/storage_test.go` | storage | Unit: retry/attempt guards, zero-attempt connect errors, list-limit clamp, nil-backend guards. Integration (`STORAGE_INTEGRATION=1`): relational/doc account CRUD, credential conflicts/rename, steal/idempotent re-attach, unverified reaper typed time, separate containers, concurrent atomic document writes, constraints. |
+| `internal/storage/testutil_test.go` | storage | Isolated schema integration harness (per-run test schema, `search_path` DSN, DSN safety guard, exact-schema cleanup, TestMain leftover-schema check) plus unit pins for schema-name/drop/search-path/DSN validation and an integration isolation/cleanup check. |
+| `internal/storage/world_test.go` | storage | Unit: world/object/JSON validation, narr lock key, SQL error mapping, zero-recipient guards. Integration: worlds/objects/state/snapshots, narr commit chain + concurrent atomic tip, ordered listing/validation/concurrency, additive schema constraints/migration, duplicate-precheck stops destructive migration. |
+| `internal/ui/kit_test.go` | ui | Layout primitives: Panel title/content/width wrapping/padding/clamping/ANSI/wide glyphs, Bar proportions, Overlay centering/tall-foreground/ANSI/width wrapping/alignment/control stripping, cell sanitization. |
+| `internal/ui/ui_test.go` | ui | Full user loop with deterministic flat world/test world: router landing/wizard/reveal/esc, route-A auth narration → GameScreen, keyed wizard/reveal/guest identity, movement/inventory/view, camera pan/clamp/dots, gate glyph render, town door/store overlay/unmount, single tick chain + identity swap, verify shortcuts/shared-account persistence, stateTick stay refresh, shop `i` closes server session, render sanitization, window-size debounce, modal key dispatch, verify errors/quit guard, async login pending/errors/backoff/char limits. |
 
-Integration runs:
+## World persistence & authoring (current)
 
-    STORAGE_INTEGRATION=1 go test ./internal/storage -count=1
-    go test ./... -count=1
+- `internal/game/persist.go`: `NewServerWorld(WorldSpec)` boots terrain from
+  the record's seed and replays authored `world_objects` — enemy groups
+  with payload stats, merchant/village/friendly rows projected to
+  walkable dots, `kind=edit` terrain patches applied after regeneration.
+  Negative anchors/edits expand the served rect instead of being dropped;
+  persisted dims are clamped; malformed rows/spawns fall back safely
+  (spawn always walkable). Growth/resize rebuilds content from the same
+  record and preserves tool rows. `cmd/app/server/main.go` prefers the
+  active persisted world row (`ActiveWorld` → load → `AttachWorldStore` +
+  narr store); no active world uses the classic `W_SEED` flow.
+- `internal/game/tools.go`: `PlaceObject` / `TerrainEdit` / `UpdateObject` /
+  `RemoveObject` / `Objects(kinds…)` write through `WorldStore` first,
+  then apply live (`applyObject`); memory mode keeps negative ephemeral
+  IDs so patch/remove stay addressable without SQL. Guarantees: anchors
+  are both-or-neither and validated in-bounds/walkable (edits skip anchor
+  checks and carry `{x,y,g}` deltas); anchor-less placements land on a
+  region spot and record real coords; removal is idempotent/404 on
+  second call; village roster/items/quests are validated; village
+  update/removal clears affected players' town/overlay state and fights.
+  `SpawnEnemyGroup` writes its row and `DespawnEnemy` drops it, so
+  restart/resize replay keeps tool content.
+- HTTP (`internal/httpapi`): `/healthz` is open; all `/api/*` routes require
+  `Authorization: Bearer $AIMUD_ADMIN_TOKEN` and fail closed with 503 when
+  the token is unset. The tool surface is `GET /api/world`,
+  `GET/POST /api/world/enemies`, `DELETE /api/world/enemies/{id}`,
+  `POST /api/world/announce`, `GET/POST /api/world/objects`,
+  `PATCH/DELETE /api/world/objects/{id}`, `POST /api/world/terrain`.
+- Tests: `persist_test.go`, `events_test.go`, `tools_test.go`,
+  `tstore_test.go`, `httpapi/server_test.go`, `tests/smokes/`, and
+  `storage/world_test.go` integration coverage.
 
-## Towns (slice 1: the gate glyph)
+## Camera (viewport windowing)
 
-- `internal/game/world.go`: `tileGate = '町'` (machi, the town kanji)
-  joins the terrain glyph vocabulary — walkable like everything that
-  isn't water; `IsWideGlyph` (game-side, shared with the UI) reports
-  the two-cell render width. Today it's paint-only: stepping on it
-  walks, nothing reads it as a door yet.
-- `internal/ui/game.go`: width-aware field math — `glyphCellWidth` +
-  `cellsBefore` translate rune-indexed world tiles to display cells;
-  the `@` splice is cell-anchored, and over a wide glyph the `@`
-  claims both cells ("@ " two-cell replacement) so rows never shift.
-- Tests: `TestGateGlyphWalkableAndPainted` (paint via a `kind=edit`
-  row through `PlaceObject`, walk onto it, `@` composites with the
-  two-cell claim, row display width stays aligned),
-  `TestGlyphCellWidth` (the width table + `IsWideGlyph` agreement).
-- Complexity bail-out documented per user note: the width handling is
-  ~40 lines total confined to the splice; if more CJK glyphs ever
-  arrive, generalize `IsWideGlyph` into a rune-width table
+- `internal/ui/game.go`: the field pane is a **camera window** into the
+  world, not the whole world. `camX/camY` is the window's top-left in
+  absolute coords; it pans only when the player leaves a `camPad=3`
+  dead-zone near a viewport edge (lazy, clamped to the served rect).
+  Worlds smaller than the pane render whole (cam pinned at 0,0).
+- The terrain cache keys on `(version, camX, camY, paneW, paneH)`; enemy
+  dots (`x`), merchant (`$`), town gates/NPCs composite into the slice.
+- Resize decoupling: the world only grows to fit a bigger pane
+  (`Resize(max(field, curW))`); a smaller pane keeps the world and pans.
+  Persisted/wide worlds (e.g. 98×25 or 120×60 spans) render windowed on
+  smaller terminals instead of being regenerated to fit.
+- Tests (in `ui_test.go`): `TestCameraPansWithPlayer`,
+  `TestCameraSmallWorldStaysPut`, `TestCameraFieldRendersDots`.
+
+## Infinite world (chunked plane)
+
+- `internal/game/terrain.go`: unbounded plane of chunks (`chunkSize=32`).
+  Every tile is a pure function of (world seed, absolute coords) —
+  splitmix64 hash noise + bilinear coarse lattice + two separable blur
+  passes per axis with the shared `blurKernel`/`blurPass` and
+  `heightGlyph` thresholds. `blurPass` clamps ragged/partial fields;
+  chunk cache size is bounded/evicted with deterministic regeneration.
+- `internal/game/grow.go`: `absorbInto` grows the served rect in whole
+  chunks per direction; absolute coordinates never shift (rect origin
+  moves), preserved tiles copy verbatim, authored edits/gates re-apply,
+  region recomputes to absolute coords. `guaranteeBeach` forces a
+  walkable strip through the fresh band along the step direction;
+  `landSpawnRing` carves the spawn tile + 4-neighborhood on every boot
+  path; all-water spawn fallback is safe.
+- `internal/game/player.go`: movement absorbs into the plane when
+  crossing the rect, then walks (water still blocks);
+  `TestMoveExploresPastOldBounds` pins east/north roam + growth.
+- `internal/game/persist.go`: `spawnWorldBase` boots any world as a slice
+  of the same plane; resize only grows the rect and replays content.
+  `World` snapshots include `OriginX/OriginY`.
+- `internal/ui/game.go`: camera math works in absolute coords; negative
+  absolute columns are legal; wide glyphs are padded so rows stay
+  aligned (the gate glyph `町` renders as `#` per the data-vs-render
+  bail-out, while width-aware math still handles wide runes).
+- Tests: `world_test.go` (reachability, water, growth/gates, all-water
+  fallback, region preference, diagonal growth, huge-growth rejection,
+  determinism/negative seams/eviction, blur guards, runtime negative
+  edit), `player_test.go` (`TestMoveExploresPastOldBounds`),
+  `frontier_test.go` (late chunk cap/terrain), `persist_test.go`.
+
+## Towns, talks, stays, items & stores
+
+- **Towns** (`internal/game/town.go`): one authored `village` row
+  materializes a nested coordinate space — walled rect clamped from
+  `radius`, doorway pair on the west rim (`=` + Entry inside),
+  authored interior patches (controls/bounds ignored), roster projected
+  to walkable `npc_town` dots (≤32 NPCs, deduped/unique names, bounds
+  checked). `buildTownWith` registers local goods into the Server's own
+  item registry. `Player.townRef` is per-player nesting; entry/exit is
+  walk-only through the doorway; death/respawn clears the ref. Town
+  versions come from a collision-safe monotonic sequence + state
+  signature. Refresh/removal clears stores/talks/stays/stayOffers and
+  affected player refs. Tests: `town_test.go`, `tools_test.go`,
+  `grant_lock_test.go` (`TestTownEnterExitRoundtrip`,
+  `TestTownEnterRoundtripPlacedFromTool`, `TestGatesSurviveGrowth`,
+  `TestTownVersionDistinctCollisionSafeAndStateSensitive`,
+  `TestTownRosterCapDedupeBoundsAndTrafficFree`, etc.).
+- **Talks & quests** (`internal/game/talk.go`): bumping a town NPC opens a
+  talk session keyed by fingerprint; lines resolve from docdb narr
+  commits (`narr_revisions` via `NarrStore`/`NarrCommits`, seeded safely
+  without clobbering existing narration) → row payload `convo` entries →
+  canned pool. Closing may grant a quest with bounded count/reward and
+  whitelisted target/objective (one active per title, duplicate/done/log
+  rules, kill-target progress pays coins+XP through `checkLevel`). Tests:
+  `talk_test.go`, `concurrency_test.go` (narr off-lock/seed policy),
+  `storage/world_test.go` (narr commits integration).
+- **Stays** (`internal/game/stay.go`): bumping an innkeep opens a standing
+  offer at the town/offer cost (`stay_cost` payload default 5, clamped
+  0..10000, negative falls back). Accept charges once (rejects
+  insufficient/stale/mismatched offers); the running stay advances on
+  game ticks, pins movement/commands via gating, then restores HP/mana;
+  `esc` cancels without healing; town removal mid-sleep doesn't heal.
+  Tests: `stay_test.go`.
+- **Items & stores** (`internal/game/item.go`, `store.go`): per-Server
+  `ItemRegistry` seeded from immutable global templates (four evergreen
+  goods) plus town-local items from village `data.items`. Validation
+  bounds: price 0..10000, kinds potion/gear, effects `atk/def:+1..+5` and
+  `hp/mana:+1..+50`, ≤32 local items, namespaced unique IDs
+  (`<town>:<thing>`), safe non-colliding inventory keys; persisted
+  invalid rows log-and-skip; unsupported gear effects refuse/refund.
+  Pack potion order derives from the registry (`PackPotions`). Stores
+  are keyed by counter (`Server.stores`) with per-player browsing refs
+  (`storeOf`); the world merchant uses globals, town storekeeps build
+  from touched dot wares; `esc`/stepping away closes. Narration commits
+  are append-only revisions in relational `narr_revisions` with atomic
+  tip commit. Hostile anchors on claimed town door tiles are rejected at
+  tool time and projected off on replay. Tests: `item_test.go`,
+  `store_test.go`, `tstore_test.go`, `world_test.go`,
+  `storage/world_test.go` (`TestIntegrationNarrCommits`), `ui_test.go`
+  (`TestUIStoreOverlayInTown`, `TestUIStoreOverlayUnmountsOnClose`),
+  `tests/smokes/`.
 
 ## SSH surface cheat-sheet (what the servers actually require)
 
-- `wish.WithPublicKeyAuth(accept-all)` + `NoClientAuthCallback` returning
-  `PartialSuccessError{Next: {PublicKeyCallback, KeyboardInteractiveCallback}}`:
-  keyed clients authenticate via publickey without prompting; keyless
-  clients need one empty keyboard-interactive reply (smokes send `"\r"`).
+- Two-lane auth: `wish.WithPublicKeyAuth(accept-all)` +
+  `NoClientAuthCallback` returning
+  `PartialSuccessError{Next: {PublicKeyCallback, KeyboardInteractiveCallback}}`
+  — keyed clients authenticate via publickey without prompting; keyless
+  clients need one empty keyboard-interactive reply (smokes send `"\r"`)
+  and get a unique per-session guest identity (`guest:<random>`,
+  `Identity.IsGuest`) rather than a shared guest player slot.
 - `x/crypto` ≥0.35 for `NoClientAuthCallback`/`PartialSuccessError`
   (module is on v0.53; charm ssh v0.0.0-2025… overlays its pub key
   handler AFTER the ServerConfigCallback config — the callback wins).
+- Accounts live in the document backend (memory fallback with nil DB);
+  passwords use crypto/rand, policy/throttle/atomic SetPassword and
+  key-steal behavior are exercised in `internal/auth/accounts_test.go`.
 
-## Harness slice 1: the AI game master, two-stage (cactus)
+## Harness: the AI game master, two-stage (cactus)
 
-- **Game seam** (`internal/game/gm.go`, `frontier.go`, `frontier` hooks):
-  `GMEvent` roundup ring (cap 64) with `gmNote` hooks (login/death/kill/
-  quest/announce/explore); `DrainGMEvents` + `Observe()` (dead-lock pin
-  `TestGMObserveDoesNotDeadlock` — Observe must never double-take
-  playersMu); `Towns()` cards; `GMAnnounce` (200-char rail); Announce
-  now fans out to every player AND notes the ring (the old "global"
-  key reached nobody's event line — latent bug fixed with the seam).
-  `Announce`'s fanout + `world growth` line land per player.
-- **The frontier queue** (`internal/game/frontier.go`): the turn trigger
-  is NOT the clock. Seed-settled boot rect (`seedSettled`, both boot
-  paths), `chunkVisit` fires ONE explore gmEvent per fresh chunk FIRST
-  visit (and non-blocking pokes the 1-buffer `Server.gmWake` door via
-  `Poke()`), `bumpSettled` counts authored entities per chunk (spawn
-  rails), `settleCap=3` (population degree — at cap a chunk is quiet
-  ground), `frontierSpots`/`GMFrontierSpot` (spawn mediation: walkable
-  tiles in unsettled chunks chunk-adjacent to settled ones, growing the
-  plane a chunk EAST when the boot rect covers all its chunks — the
-  neutral test pin `TestFrontierSpotsRidesTheDeck`; enemies live at the
-  dark edge). The cadence ticker is only a heartbeat floor: the queue
-  is frontier-driven, so an idle world never spends LLM budget.
+- **Game seam** (`internal/game/gm.go`, `frontier.go`): `GMEvent` roundup
+  ring (cap 256, seq cursor) with `gmNote` hooks (login/death/kill/quest/
+  announce/explore); `DrainGMEvents` (legacy draining) plus durable
+  `PeekGMEvents`/`PeekReadout` + `AckGMEvents`; `Observe()` must never
+  double-take `playersMu` (`TestGMObserveDoesNotDeadlock`); `Towns()`
+  cards; `GMAnnounce` (200-byte rune-safe cap, sanitized); `Announce`
+  fans out to every player and notes the ring. `Terrain()` reports
+  frontier/settled stats.
+- **The frontier queue** (`internal/game/frontier.go`): exploration-driven
+  trigger; seed-settled boot rect chunks at `settleCap=3`; `chunkVisit`
+  fires one explore event per fresh first visit and pokes the coalescing
+  `gmWake` door; `bumpSettled` enforces the cap for late/absorbed chunks
+  (despawn releases capacity); `frontierSpots`/`GMFrontierSpot` exclude
+  occupied tiles (players/NPCs/enemies/gates), grow the plane when
+  needed, rank by distance with spread filter, and gate anchors with
+  `walkableAt`/`absNearServed` (negative absolute coords legal, huge
+  jumps rejected); GM spawn/raise check occupancy and cap, produce
+  deterministic safe payload/names under fixed seed, and return
+  actionable errors. Cadence ticker is only a heartbeat floor; an idle
+  world doesn't spend LLM budget. `debug.go` exposes copy-returning test
+  hooks and `DebugFlattenWorld`/`DebugSetPlayer`/`DebugTownRef` full resets.
 - **Two-stage loop** (`internal/harness/loop.go`, `actions.go`):
-  STAGE 1 = the PERSONA turn — pure lore, NO tool schema attached (the
-  writer never becomes the interpreter; config `system_prompt` seed,
-  text-protocol suffix only rides in single-stage fallback). STAGE 2 =
-  the INTERPRETER turn — verb card (`configs/gm_tools.json`, OpenAI
-  function-calling format) attached, native `tool_calls` come back
-  (verified live against `cactus serve`: standard wire shape, clean
-  flat arguments, `cloud_handoff:false`). Parse priority: structured
-  tool calls → tolerant JSON fallback (`parseActions` — the single-
-  backend degradation floor, the harness-mock CI contract) → pure
-  prose = deliberate no-op (the engine's `the world holds its breath`
-  never floods players). Rails per cycle: ≤ maxActions, unknown verbs
-  decline at the seam, announce cap; the generations ledger
-  (`harness.RelationalGeneration` adapter) writes one `gm_cycle` row
-  per turn — the debug trail + the parser's regression corpus.
-- **Provider** (`configs/harness.yaml` + compose env): `cactus serve
-  google/gemma-4-E2B-it --no-cloud-handoff --port 1243` on the Mac host
-  (brew formula from cactus-compute/cactus, credited in README);
-  `HARNESS_BASE_URL=http://host.docker.internal:1243/v1` +
-  `HARNESS_MODEL=gemma-4-e2b-it-cq4`. LM Studio :1234 stays the
-  fallback provider (same client). Cloud handoff pinned OFF ( determ-
-  inistic, offline GM; the fallback when the model fumbles is the
-  no-op log, never a cloud call).
-- **Tests**: `internal/harness/loop_test.go` (scripted endpoint: the
-  two-stage probe `TestLoopTwoStageCactus` — prose persona → native
-  tool_calls → applied verb; prose-noise no-op; 7-case parse table),
-  `internal/game/gm_test.go` (roundup ring + cap/overflow, dead-lock
-  pin, towns cards, announce cap, frontier visit/revisit + the poke
-  door, frontier spot mediation past the settled boot rect).
-- **Charted gotchas**: harness logging wants cycle logs (the deployed
-  container logs cycle/announce lines — the deployment's debug trail);
-  the `exploration→turn` ledger lives in `generations.kind=gm_cycle`
-  (the GM turn's audit row; capture table for parser regressions).
-
-## Harness slice 2: builder verbs live (cactus two-stage, frontier queue)
-
-- The GM can now BUILD: verb card v2 (`configs/gm_tools.json`) carries
-  `announce` / `spawn_enemies` (count/level — flat primitive params,
-  the rails pick the exact frontier tile and cap sizes) /
-  `raise_village` (name only — lands with a default roster: innkeep +
-  storekeep + villager, the store wired to the global item registry).
-  Nothing destructive is ever on the card (removal stays admin-only,
-  noted here so nobody "helpfully" wires it). parseToolCalls maps
-  native tool_calls by NAME; unknown verbs decline at the seam.
-- **Provider split is now explicit**: persona = LM Studio :1234
-  (`google/gemma-4-e4b`, lore only, never sees the verb card);
-  interpreter = cactus :1243 (`gemma-4-e2b-it-cq4`, converts the
-  persona's decision into tool_calls). config `interpreter_base_url`/
-  `interpreter_model` + env `HARNESS_INTERPRETER_BASE_URL`/`_MODEL`.
-  The two-stage harness holds both clients (h.iclient for the
-  interpreter; `chat()` routes by stage).
-- **Poke-storm rail**: a deep explorer once triggered a full two-stage
-  turn per FOOTSTEP (3 turns in 1s) — the turn cooldown (config
-  `cooldown`, default 15s) quiets the door between turns; stragglers
-  fold into the ring (nothing is dropped). `turnInFlight` coalesces.
-- **Frontier anti-stacking (the `-32,-32` bug)**: the spot pool is
-  ranked nearest the explorer's edge with a random tie-break, and the
-  SPREAD filter drops anchors within 6 tiles of a live enemy dot —
-  bands appear at DIFFERENT dark-edge tiles (verified live:
-  "Pine Outpost" raised + bands landing at varied coords). `walkableAt`
-  + `absNearServed` gate anchors (negative ABS coords are legal; a
-  galaxy-away anchor must NOT absorb the plane — the 99999,99999 test
-  froze the suite once).
-- **Smoke self-cleaning**: `town_store_authored_counter` removes its
-  own smokequay row at the end (the sweep-by-name ecology previously
-  re-leaked it every run); `door_tile_rejects_hostile_anchor` authors
-  its own door village ANCHORLESS when no village exists in the
-  readback — a pinned water tile on a re-rolled standalone seed 400'd
-  the scenario (the seed lottery), so author-smokes never pin coords.
-- **Storage-integration cleanup truth** (`internal/storage/world_test.go`):
-  test ctx dies with the test — cleanups run on a FRESH context, the
-  pool closes INSIDE the cleanup AFTER the deletes, and the
-  previously-active world's `is_active` is RESTORED (ActivateWorld's
-  one-active invariant otherwise flips the live world off → the
-  container boots the SEED flow and "nothing new appears" — shipped
-  once, twice-rooted here. Boot log `world generated` instead of
-  `persisted world loaded` = the tell).
-- **The GM's self-feedback rule**: announces do NOT note the GM's
-  roundup ring (the announce→event→announce runaway once made the GM
-  narrate to an empty world every beat). Players feel announcements;
-  the GM does not hear its own voice.
+  STAGE 1 = PERSONA turn — pure lore, no tool schema (config
+  `system_prompt` seed; text-protocol suffix only in single-stage
+  fallback). STAGE 2 = INTERPRETER turn — verb card
+  (`configs/gm_tools.json`, OpenAI function-calling format) attached,
+  native `tool_calls` parsed with Type taken from tool name and
+  whitelisted. Parse priority: structured tool calls → tolerant JSON
+  fallback (`parseActions`) → prose no-op. Event durability: `PeekReadout`
+  events are acked only after a successful turn; model failure/context
+  cancel leaves events pending (bounded harness-side pending buffer for
+  legacy draining `Observe`). Rails/caps: maxActions, unknown verbs
+  decline at seam, announce cap, per-turn token budget (interpreter
+  skipped when spent), response-size cap, retries/backoff, request
+  timeout, prompt-injection escaping/truncation, separate interpreter
+  key, sanitized URL logging, temperature 0 serialized. The generations
+  ledger (`harness.RelationalGeneration`) writes one `gm_cycle` row per
+  turn.
+- **Provider** (`configs/harness.yaml` + compose env): persona defaults to
+  LM Studio `:1234` (`google/gemma-4-e4b`); interpreter is cactus serve
+  `google/gemma-4-E2B-it --no-cloud-handoff --port 1243`
+  (`gemma-4-e2b-it-cq4`, `HARNESS_INTERPRETER_BASE_URL`/`_MODEL`),
+  reachable from containers via `host.docker.internal` (podman override
+  re-points `host.containers.internal`). Cloud handoff is pinned OFF;
+  fallback when the model fumbles is no-op/narration, never a cloud
+  call. Config validation covers enabled/model requirement, field
+  defaults/env precedence, numeric bounds, cooldown 0, timeout/temperature/
+  max_tokens/retries/backoff/response cap/turn budget, and schema bounds
+  matching game rails.
+- **Tests**: `internal/harness` (`loop_test.go`, `client_test.go`,
+  `config_test.go`, optional `integration_test.go`), `internal/game`
+  (`gm_test.go`, `frontier_test.go`), `tests/harness_mock` + CI
+  `harness-mock.yml`.
 - **Tuning levers** (`configs/harness.yaml` / compose env): cadence
-  (heartbeat floor, 45s), `cooldown` (15s — the dense default),
-  settleCap=3 (the population degree — lower for denser ground),
-  maxActions=3 (rails cap per turn).
+  (heartbeat floor, 45s), `cooldown` (15s), `timeout` 30s, `max_tokens`
+  512, `max_turn_tokens` 8192, `max_response_bytes` 1 MiB. `settleCap=3`
+  and the per-cycle `maxActions=3` cap are game/loop constants.
+
+## Storage integration isolation (WP-19)
+
+- `STORAGE_INTEGRATION=1` opts into real-DB tests; unit tests run without
+  a database. The gate uses isolated per-run/per-test schemas
+  (`wp19_test_*`) injected via `search_path` in the DSN so migrations and
+  all test writes stay private; the public/live schema (including any
+  active world) is never touched.
+- DSN safety: requires explicit `POSTGRES_DSN`/`DOCUMENT_DSN` (or
+  `STORAGE_TEST_*_DSN` overrides), refuses non-loopback hosts unless
+  `STORAGE_TEST_ALLOW_REMOTE_DSN=1` is set for a test-scoped DB, refuses
+  system databases, and fails fast when enabled but unreachable.
+- Cleanup closes pools and drops only the exact generated schema on a
+  fresh bounded context (never broad name-prefix/LIKE deletes); `TestMain`
+  verifies no schema with this run's prefix survived when the integration
+  gate actually ran. `TestIntegrationSchemaIsolationAndCleanup` exercises
+  the isolation/cleanup path.
+
+## Infrastructure & CI gotchas
+
+- Host ports are loopback-published by compose by default: SSH
+  `127.0.0.1:2525`, HTTP admin `127.0.0.1:8081`; DB ports are not
+  published by default. For host-side integration tests expose them via a
+  temporary loopback override (`127.0.0.1:5432:5432` /
+  `127.0.0.1:5433:5432`, never `0.0.0.0`).
+- Compose requires an untracked repo-root `.env` with `POSTGRES_USER`,
+  `POSTGRES_PASSWORD`, `AIMUD_ADMIN_TOKEN`; from `build/` use
+  `--env-file ../.env`, from repo root `--env-file .env`. `deploy.sh`
+  builds first, compares image IDs, force-recreates gamemaster on
+  mismatch, and fails unless `/healthz` succeeds. `dev.sh` checks gofmt
+  without rewriting and warns loudly when storage integration is skipped.
+- Never use `docker compose start` instead of `up -d --build` after
+  binary changes — it silently reuses a stale image. `compose stop
+  gamemaster` can leave Docker Desktop holding host ports; stop the
+  container and release/change the local port for a simultaneous
+  `go run`.
+- `W_SEED` pins seed-flow terrain creation (compose pins `20260909`);
+  tests use fixed-seed constructors/`NewServerWorld(WorldSpec)` and
+  `DebugFlattenWorld` instead of time-seeded `NewServer()`.
+- `build/README.md` covers host scripts/env/containers; live operational
+  gotchas and historical handoff notes live in `tests/DEBUG_STATE.md`.
