@@ -33,3 +33,9 @@ data/
 # --- logs / scratch ---
 *.log
 debug
+
+# --- committed-secret guard rails ---
+*password*
+*passwd*
+pawssword*
+tests/tmp/
