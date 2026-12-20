@@ -16,11 +16,17 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
 	"time"
 )
+
+// maxListLimit bounds list queries so a caller cannot force an unbounded
+// scan/allocation. Requests above it are clamped; non-positive limits
+// return an empty result without querying.
+const maxListLimit = 500
 
 // ErrNotAvailable is returned by store methods when the backend was
 // never connected.
@@ -98,8 +104,16 @@ func (s *Store) Close() {
 	}
 }
 
-// retry runs fn until it succeeds, MaxRetries is hit, or ctx is done.
+// retry runs fn until it succeeds, attempts is hit, or ctx is done.
+// A non-positive attempt count is a configuration error and is returned
+// before fn runs (so callers never proceed with a nil pool).
 func retry(ctx context.Context, what string, attempts int, wait time.Duration, fn func() error) error {
+	if attempts <= 0 {
+		return fmt.Errorf("storage: connect %s: no connection attempts configured (attempts=%d)", what, attempts)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("storage: connect %s: %w", what, err)
+	}
 	var err error
 	for i := 1; i <= attempts; i++ {
 		if err = fn(); err == nil {
@@ -109,13 +123,27 @@ func retry(ctx context.Context, what string, attempts int, wait time.Duration, f
 			break
 		}
 		slog.Warn("storage: backend not ready, retrying", "backend", what, "attempt", i, "err", err)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
+			timer.Stop()
+			return fmt.Errorf("storage: connect %s: %w", what, ctx.Err())
+		case <-timer.C:
 		}
 	}
-	return err
+	return fmt.Errorf("storage: connect %s: %w", what, err)
+}
+
+// clampListLimit bounds a list query's row count. Non-positive limits
+// yield zero (empty result) and oversized limits clamp to maxListLimit.
+func clampListLimit(limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	if limit > maxListLimit {
+		return maxListLimit
+	}
+	return limit
 }
 
 // --- value types shared across stores ---------------------------------------
@@ -162,7 +190,9 @@ type RelationalStore interface {
 	// SaveGeneration persists one AI-generated artifact and returns it
 	// with its assigned ID.
 	SaveGeneration(ctx context.Context, g Generation) (Generation, error)
-	// RecentGenerations lists the latest artifacts, newest first.
+	// RecentGenerations lists the latest artifacts, newest first. A
+	// non-positive limit returns an empty slice; limits above the
+	// package cap are clamped.
 	RecentGenerations(ctx context.Context, limit int) ([]Generation, error)
 
 	// --- world persistence (see world.go) ---
@@ -206,17 +236,28 @@ type DocumentStore interface {
 	AccountByCredential(ctx context.Context, credType, id string) (Account, error)
 	// NameFree reports whether an account name is unused.
 	NameFree(ctx context.Context, name string) (bool, error)
-	// RenameAccount rekeys the account and reindexes its credentials.
-	// ErrConflict if the new name is taken.
+	// RenameAccount rekeys the account and reindexes its credentials
+	// atomically. ErrConflict if the new name is taken; ErrNotFound if
+	// the old account is missing.
 	RenameAccount(ctx context.Context, oldName, newName string) error
-	// SetPasswordHash replaces the stored hash (acked untouched).
+	// SetPassword atomically replaces the password hash and the
+	// verified/acked flag in one write. ErrNotFound when absent.
+	SetPassword(ctx context.Context, name, hash string, acked bool) error
+	// SetPasswordHash atomically replaces the stored hash (acked
+	// untouched). ErrNotFound when absent.
 	SetPasswordHash(ctx context.Context, name, hash string) error
-	// AckPassword marks the account verified: the player has copied
-	// the generated password (or set their own).
+	// AckPassword atomically marks the account verified: the player has
+	// copied the generated password (or set their own). ErrNotFound
+	// when absent.
 	AckPassword(ctx context.Context, name string) error
+	// AttachCredential atomically binds the credential to the account,
+	// stripping it from any previous owner and re-pointing the index in
+	// the same transaction. ErrNotFound when the account is absent.
 	AttachCredential(ctx context.Context, name string, c Credential) error
 	// ListUnverifiedBefore returns unverified accounts created before
-	// t arbitrarily old (reaper input).
-	ListUnverifiedBefore(ctx context.Context, t time.Time) ([]Account, error)
+	// t (reaper input), oldest first, bounded by limit. A non-positive
+	// limit returns an empty slice; limits above the package cap are
+	// clamped.
+	ListUnverifiedBefore(ctx context.Context, t time.Time, limit int) ([]Account, error)
 	Close()
 }

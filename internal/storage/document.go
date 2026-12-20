@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -36,7 +37,10 @@ func connectDocument(ctx context.Context, dsn string, cfg Config) (*Document, er
 		return nil
 	})
 	if err != nil {
-		return nil, wrap("docdb", err)
+		if pool != nil {
+			pool.Close()
+		}
+		return nil, err
 	}
 
 	d := &Document{pool: pool}
@@ -47,8 +51,9 @@ func connectDocument(ctx context.Context, dsn string, cfg Config) (*Document, er
 	return d, nil
 }
 
-// migrate creates the single documents table. Idempotent — the whole
-// point of the document backend is that user payloads never need one.
+// migrate creates the single documents table and the additive indexes
+// needed by account queries. Idempotent — the whole point of the
+// document backend is that user payloads never need a migration.
 func (d *Document) migrate(ctx context.Context) error {
 	_, err := d.pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS documents (
@@ -57,6 +62,10 @@ func (d *Document) migrate(ctx context.Context) error {
 			created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
 			updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 		);
+		CREATE INDEX IF NOT EXISTS idx_documents_unverified_accounts
+			ON documents (created_at, key)
+			WHERE key LIKE 'account:%'
+			  AND COALESCE(doc->>'password_acked', 'false') = 'false';
 	`)
 	if err != nil {
 		return fmt.Errorf("storage: docdb migrate: %w", err)
@@ -77,9 +86,29 @@ func (d *Document) Ping(ctx context.Context) error {
 //
 //	account:<name>   → the Account document
 //	cred:<type>:<id> → {"account": "<name>"} — the credential index
+//
+// All account mutations serialize on a transaction-scoped advisory lock
+// (one namespace lock; account/credential keys are the only documents
+// mutated through these APIs and the volume is tiny). Inside that lock
+// we still use conditional SQL (`ON CONFLICT DO NOTHING` + affected-row
+// checks, `SELECT ... FOR UPDATE`, and atomic jsonb field updates) so
+// concurrent create/rename/attach/password/ack calls cannot lose updates
+// or leave a credential pointing at two accounts. The advisory lock
+// guarantees a deterministic lock order and avoids multi-row deadlocks.
 
 func accountKey(name string) string     { return "account:" + name }
 func credentialKey(t, id string) string { return "cred:" + t + ":" + id }
+
+// accountNamespaceLock is the fixed transaction advisory-lock key for
+// document account mutations.
+const accountNamespaceLock int64 = 0x61696d7564616363 // "aimudacc"
+
+func lockAccountNamespace(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, accountNamespaceLock); err != nil {
+		return fmt.Errorf("storage: lock accounts: %w", err)
+	}
+	return nil
+}
 
 // docWriter is satisfied by both *pgxpool.Pool and *pgx.Tx, letting
 // multi-document operations run on a transaction while single-document
@@ -103,20 +132,52 @@ func decodeDoc(raw string, v any) error {
 	return nil
 }
 
-func upsertDoc(ctx context.Context, qx docWriter, key, doc string) error {
-	_, err := qx.Exec(ctx, `
-		INSERT INTO documents (key, doc, updated_at) VALUES ($1, $2, now())
-		ON CONFLICT (key) DO UPDATE SET doc = $2, updated_at = now()
+func decodeDocCtx(op, raw string, v any) error {
+	if err := json.Unmarshal([]byte(raw), v); err != nil {
+		return fmt.Errorf("storage: %s: decode document: %w", op, err)
+	}
+	return nil
+}
+
+// insertDocOnce inserts a new document only when the key is free.
+// It returns false when the key already exists (no overwrite).
+func insertDocOnce(ctx context.Context, qx docWriter, key, doc string, createdAt time.Time) (bool, error) {
+	tag, err := qx.Exec(ctx, `
+		INSERT INTO documents (key, doc, created_at, updated_at) VALUES ($1, $2, $3, now())
+		ON CONFLICT (key) DO NOTHING
+	`, key, doc, createdAt)
+	if err != nil {
+		return false, fmt.Errorf("storage: insert document: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// updateExistingDoc atomically replaces an existing document row's doc.
+// It returns false when the key no longer exists.
+func updateExistingDoc(ctx context.Context, qx docWriter, key, doc string) (bool, error) {
+	tag, err := qx.Exec(ctx, `
+		UPDATE documents SET doc = $2, updated_at = now() WHERE key = $1
 	`, key, doc)
 	if err != nil {
-		return fmt.Errorf("storage: save %s: %w", key, err)
+		return false, fmt.Errorf("storage: update document: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func upsertDoc(ctx context.Context, qx docWriter, key, doc string) error {
+	_, err := qx.Exec(ctx, `
+		INSERT INTO documents (key, doc, created_at, updated_at) VALUES ($1, $2, now(), now())
+		ON CONFLICT (key) DO UPDATE SET doc = EXCLUDED.doc, updated_at = now()
+	`, key, doc)
+	if err != nil {
+		return fmt.Errorf("storage: save document: %w", err)
 	}
 	return nil
 }
 
 func deleteDoc(ctx context.Context, qx docWriter, key string) error {
 	if _, err := qx.Exec(ctx, `DELETE FROM documents WHERE key = $1`, key); err != nil {
-		return fmt.Errorf("storage: delete %s: %w", key, err)
+		return fmt.Errorf("storage: delete document: %w", err)
 	}
 	return nil
 }
@@ -159,7 +220,7 @@ func fetchDoc(ctx context.Context, qx docQuerier, key string, v any) error {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
-		return fmt.Errorf("storage: fetch %s: %w", key, err)
+		return fmt.Errorf("storage: fetch document: %w", err)
 	}
 	return decodeDoc(raw, v)
 }
@@ -178,8 +239,9 @@ func (d *Document) avail() error {
 }
 
 // CreateAccount persists the account and its credential index in one
-// transaction. ErrConflict when the name is taken or any credential is
-// already mapped to a different account.
+// transaction using insert-if-absent writes. ErrConflict when the name
+// is taken or any credential is already indexed (including owned by
+// another account).
 func (d *Document) CreateAccount(ctx context.Context, a Account) error {
 	if err := d.avail(); err != nil {
 		return err
@@ -202,36 +264,42 @@ func (d *Document) CreateAccount(ctx context.Context, a Account) error {
 	}
 	defer tx.Rollback(ctx)
 
-	// all conflict probes and writes must see the same snapshot inside
-	exists, err := existsDoc(ctx, tx, accountKey(a.Name))
+	if err := lockAccountNamespace(ctx, tx); err != nil {
+		return fmt.Errorf("storage: create account: %w", err)
+	}
+
+	created, err := insertDocOnce(ctx, tx, accountKey(a.Name), adoc, a.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("storage: create account: %w", err)
 	}
-	if exists {
+	if !created {
 		return ErrConflict
 	}
+
+	// deterministic credential insert order (keys are unique).
+	type credEntry struct {
+		key string
+		doc string
+	}
+	entries := make([]credEntry, 0, len(a.Credentials))
 	for _, c := range a.Credentials {
-		var idx struct {
-			Account string
-		}
-		err := fetchDoc(ctx, tx, credentialKey(c.Type, c.ID), &idx)
-		switch {
-		case errors.Is(err, ErrNotFound):
-			// free — good
-		case err != nil:
-			return fmt.Errorf("storage: create account: %w", err)
-		default:
-			return ErrConflict // credential owned by another account
-		}
-		if err := upsertDoc(ctx, tx, credentialKey(c.Type, c.ID), marshalRef(a.Name)); err != nil {
+		entries = append(entries, credEntry{
+			key: credentialKey(c.Type, c.ID),
+			doc: marshalRef(a.Name),
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+	for _, e := range entries {
+		inserted, err := insertDocOnce(ctx, tx, e.key, e.doc, time.Now().UTC())
+		if err != nil {
 			return fmt.Errorf("storage: create account: %w", err)
 		}
+		if !inserted {
+			return ErrConflict
+		}
 	}
-	if err := upsertDoc(ctx, tx, accountKey(a.Name), adoc); err != nil {
-		return fmt.Errorf("storage: create account: %w", err)
-	}
-	err = tx.Commit(ctx)
-	if err != nil {
+
+	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("storage: create account: %w", err)
 	}
 	return nil
@@ -249,7 +317,7 @@ func existsDoc(ctx context.Context, qx docQuerier, key string) (bool, error) {
 	var ok bool
 	err := qx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM documents WHERE key = $1)`, key).Scan(&ok)
 	if err != nil {
-		return false, fmt.Errorf("storage: exists %s: %w", key, err)
+		return false, fmt.Errorf("storage: exists document: %w", err)
 	}
 	return ok, nil
 }
@@ -297,9 +365,30 @@ func (d *Document) NameFree(ctx context.Context, name string) (bool, error) {
 	return !exists, nil
 }
 
+// fetchAccountForUpdate locks and reads one account row inside tx.
+func fetchAccountForUpdate(ctx context.Context, tx pgx.Tx, key string) (Account, time.Time, error) {
+	var raw string
+	var createdAt time.Time
+	err := tx.QueryRow(ctx,
+		`SELECT doc::text, created_at FROM documents WHERE key = $1 FOR UPDATE`, key,
+	).Scan(&raw, &createdAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Account{}, time.Time{}, ErrNotFound
+		}
+		return Account{}, time.Time{}, fmt.Errorf("storage: fetch account: %w", err)
+	}
+	var a Account
+	if err := decodeDocCtx("fetch account", raw, &a); err != nil {
+		return Account{}, time.Time{}, err
+	}
+	return a, createdAt, nil
+}
+
 // RenameAccount rekeys the account document and every credential index
-// pointing at it, in one transaction. ErrConflict if the new name is
-// taken.
+// pointing at it, in one transaction. The new name is claimed with an
+// insert-if-absent (ErrConflict if taken) and the old row is deleted
+// only after the new row/indexes are in place.
 func (d *Document) RenameAccount(ctx context.Context, oldName, newName string) error {
 	if err := d.avail(); err != nil {
 		return err
@@ -311,33 +400,37 @@ func (d *Document) RenameAccount(ctx context.Context, oldName, newName string) e
 	}
 	defer tx.Rollback(ctx)
 
-	var a Account
-	if err := fetchDoc(ctx, tx, accountKey(oldName), &a); err != nil {
+	if err := lockAccountNamespace(ctx, tx); err != nil {
 		return fmt.Errorf("storage: rename account: %w", err)
-	}
-	exists, err := existsDoc(ctx, tx, accountKey(newName))
-	if err != nil {
-		return fmt.Errorf("storage: rename account: %w", err)
-	}
-	if exists {
-		return ErrConflict
 	}
 
-	old, new := oldName, newName
+	oldKey, newKey := accountKey(oldName), accountKey(newName)
+	a, createdAt, err := fetchAccountForUpdate(ctx, tx, oldKey)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("storage: rename account: %w", err)
+	}
 	a.Name = newName
 	adoc, err := marshalDoc(a)
 	if err != nil {
 		return fmt.Errorf("storage: rename account: %w", err)
 	}
-	if err := upsertDoc(ctx, tx, accountKey(new), adoc); err != nil {
+
+	created, err := insertDocOnce(ctx, tx, newKey, adoc, createdAt)
+	if err != nil {
 		return fmt.Errorf("storage: rename account: %w", err)
 	}
+	if !created {
+		return ErrConflict
+	}
 	for _, c := range a.Credentials {
-		if err := upsertDoc(ctx, tx, credentialKey(c.Type, c.ID), marshalRef(new)); err != nil {
+		if err := upsertDoc(ctx, tx, credentialKey(c.Type, c.ID), marshalRef(newName)); err != nil {
 			return fmt.Errorf("storage: rename account: %w", err)
 		}
 	}
-	if err := deleteDoc(ctx, tx, accountKey(old)); err != nil {
+	if err := deleteDoc(ctx, tx, oldKey); err != nil {
 		return fmt.Errorf("storage: rename account: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -346,40 +439,117 @@ func (d *Document) RenameAccount(ctx context.Context, oldName, newName string) e
 	return nil
 }
 
-func (d *Document) SetPasswordHash(ctx context.Context, name, hash string) error {
+// updateAccountFields applies one atomic jsonb field update to an
+// account document inside the account namespace lock. Missing account
+// rows map to ErrNotFound. The SQL must update exactly one row per key.
+func (d *Document) updateAccountFields(ctx context.Context, op, sql string, args ...any) error {
 	if err := d.avail(); err != nil {
 		return err
 	}
-	var a Account
-	if err := fetchDoc(ctx, d.pool, accountKey(name), &a); err != nil {
-		return err
-	}
-	a.PasswordHash = hash
-	adoc, err := marshalDoc(a)
+	tx, err := d.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("storage: set password: %w", err)
+		return fmt.Errorf("storage: %s: %w", op, err)
 	}
-	return upsertDoc(ctx, d.pool, accountKey(name), adoc)
+	defer tx.Rollback(ctx)
+	if err := lockAccountNamespace(ctx, tx); err != nil {
+		return fmt.Errorf("storage: %s: %w", op, err)
+	}
+	tag, err := tx.Exec(ctx, sql, args...)
+	if err != nil {
+		return fmt.Errorf("storage: %s: %w", op, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("storage: %s: %w", op, err)
+	}
+	return nil
+}
+
+// SetPassword atomically replaces the password hash and acked flag in
+// one document update (no read-modify-write race; other fields and
+// credentials are preserved).
+func (d *Document) SetPassword(ctx context.Context, name, hash string, acked bool) error {
+	return d.updateAccountFields(ctx, "set password", `
+		UPDATE documents
+		SET doc = jsonb_set(
+			jsonb_set(doc, '{password_hash}', to_jsonb($2::text), true),
+			'{password_acked}', to_jsonb($3::boolean), true),
+		    updated_at = now()
+		WHERE key = $1 AND jsonb_typeof(doc) = 'object'
+	`, accountKey(name), hash, acked)
+}
+
+func (d *Document) SetPasswordHash(ctx context.Context, name, hash string) error {
+	return d.updateAccountFields(ctx, "set password", `
+		UPDATE documents
+		SET doc = jsonb_set(doc, '{password_hash}', to_jsonb($2::text), true),
+		    updated_at = now()
+		WHERE key = $1 AND jsonb_typeof(doc) = 'object'
+	`, accountKey(name), hash)
 }
 
 // AckPassword marks the account verified — copied the generated
 // password or set their own.
 func (d *Document) AckPassword(ctx context.Context, name string) error {
-	if err := d.avail(); err != nil {
-		return err
-	}
-	var a Account
-	if err := fetchDoc(ctx, d.pool, accountKey(name), &a); err != nil {
-		return err
-	}
-	a.PasswordAcked = true
-	adoc, err := marshalDoc(a)
-	if err != nil {
-		return fmt.Errorf("storage: ack password: %w", err)
-	}
-	return upsertDoc(ctx, d.pool, accountKey(name), adoc)
+	return d.updateAccountFields(ctx, "ack password", `
+		UPDATE documents
+		SET doc = jsonb_set(doc, '{password_acked}', 'true'::jsonb, true),
+		    updated_at = now()
+		WHERE key = $1 AND jsonb_typeof(doc) = 'object'
+	`, accountKey(name))
 }
 
+func hasCredential(creds []Credential, credType, id string) bool {
+	for _, c := range creds {
+		if c.Type == credType && c.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func withoutCredential(creds []Credential, credType, id string) []Credential {
+	kept := make([]Credential, 0, len(creds))
+	for _, c := range creds {
+		if c.Type == credType && c.ID == id {
+			continue
+		}
+		kept = append(kept, c)
+	}
+	return kept
+}
+
+// credentialOwnerForUpdate reads the owner of a credential index row
+// inside tx (lock held; nil owner/false when unregistered).
+func credentialOwnerForUpdate(ctx context.Context, tx pgx.Tx, key string) (string, bool, error) {
+	var raw string
+	err := tx.QueryRow(ctx,
+		`SELECT doc::text FROM documents WHERE key = $1 FOR UPDATE`, key,
+	).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("storage: read credential index: %w", err)
+	}
+	var idx struct {
+		Account string `json:"account"`
+	}
+	if err := decodeDocCtx("read credential index", raw, &idx); err != nil {
+		return "", false, err
+	}
+	if idx.Account == "" {
+		return "", false, fmt.Errorf("storage: credential index missing account")
+	}
+	return idx.Account, true, nil
+}
+
+// AttachCredential atomically binds one credential to an account. A
+// credential owned by a different account is stripped from the old
+// account document and re-pointed in the same transaction, preserving
+// the single-owner invariant.
 func (d *Document) AttachCredential(ctx context.Context, name string, c Credential) error {
 	if err := d.avail(); err != nil {
 		return err
@@ -391,61 +561,87 @@ func (d *Document) AttachCredential(ctx context.Context, name string, c Credenti
 	}
 	defer tx.Rollback(ctx)
 
-	var idx struct {
-		Account string `json:"account"`
-	}
-	err = fetchDoc(ctx, tx, credentialKey(c.Type, c.ID), &idx)
-	oldName := idx.Account
-	switch {
-	case errors.Is(err, ErrNotFound):
-		// unregistered — the attach path's whole purpose
-	case err != nil:
+	if err := lockAccountNamespace(ctx, tx); err != nil {
 		return fmt.Errorf("storage: attach credential: %w", err)
-	case oldName == name:
-		// already bound here; the index and account doc are in place
-		return nil
-	default:
-		// key belongs to another account: a successful password login
-		// is proof of ownership of the NAME, so the binding moves.
-		// strip the credential from the old account first — the index
-		// then upserts below keep the single-owner invariant.
-		var old Account
-		if err := fetchDoc(ctx, tx, accountKey(oldName), &old); err != nil {
-			return fmt.Errorf("storage: attach credential: %w", err)
+	}
+
+	targetKey := accountKey(name)
+	a, _, err := fetchAccountForUpdate(ctx, tx, targetKey)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return ErrNotFound
 		}
-		kept := old.Credentials[:0] // safe: docs are copies
-		for _, oc := range old.Credentials {
-			if oc.Type == c.Type && oc.ID == c.ID {
-				continue
-			}
-			kept = append(kept, oc)
+		return fmt.Errorf("storage: attach credential: %w", err)
+	}
+
+	credKey := credentialKey(c.Type, c.ID)
+	owner, found, err := credentialOwnerForUpdate(ctx, tx, credKey)
+	if err != nil {
+		return fmt.Errorf("storage: attach credential: %w", err)
+	}
+	if found && owner == name {
+		if hasCredential(a.Credentials, c.Type, c.ID) {
+			// already bound here; index and account doc are in place
+			return nil
 		}
-		old.Credentials = kept
-		odoc, err := marshalDoc(old)
+		// repair a doc missing the listed credential
+		a.Credentials = append(a.Credentials, c)
+		adoc, err := marshalDoc(a)
 		if err != nil {
 			return fmt.Errorf("storage: attach credential: %w", err)
 		}
-		if err := upsertDoc(ctx, tx, accountKey(oldName), odoc); err != nil {
+		ok, err := updateExistingDoc(ctx, tx, targetKey, adoc)
+		if err != nil {
 			return fmt.Errorf("storage: attach credential: %w", err)
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("storage: attach credential: %w", err)
+		}
+		return nil
+	}
+
+	if found && owner != name {
+		// key belongs to another account: strip it there atomically.
+		oldKey := accountKey(owner)
+		old, _, err := fetchAccountForUpdate(ctx, tx, oldKey)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			// dangling index — re-point below
+		case err != nil:
+			return fmt.Errorf("storage: attach credential: %w", err)
+		default:
+			old.Credentials = withoutCredential(old.Credentials, c.Type, c.ID)
+			odoc, err := marshalDoc(old)
+			if err != nil {
+				return fmt.Errorf("storage: attach credential: %w", err)
+			}
+			if _, err := updateExistingDoc(ctx, tx, oldKey, odoc); err != nil {
+				return fmt.Errorf("storage: attach credential: %w", err)
+			}
 		}
 	}
 
-	var a Account
-	if err := fetchDoc(ctx, tx, accountKey(name), &a); err != nil {
-		return fmt.Errorf("storage: attach credential: %w", err)
+	if !hasCredential(a.Credentials, c.Type, c.ID) {
+		if a.Credentials == nil {
+			a.Credentials = []Credential{}
+		}
+		a.Credentials = append(a.Credentials, c)
 	}
-	if a.Credentials == nil {
-		a.Credentials = []Credential{}
-	}
-	a.Credentials = append(a.Credentials, c)
 	adoc, err := marshalDoc(a)
 	if err != nil {
 		return fmt.Errorf("storage: attach credential: %w", err)
 	}
-	if err := upsertDoc(ctx, tx, credentialKey(c.Type, c.ID), marshalRef(name)); err != nil {
+	ok, err := updateExistingDoc(ctx, tx, targetKey, adoc)
+	if err != nil {
 		return fmt.Errorf("storage: attach credential: %w", err)
 	}
-	if err := upsertDoc(ctx, tx, accountKey(name), adoc); err != nil {
+	if !ok {
+		return ErrNotFound
+	}
+	if err := upsertDoc(ctx, tx, credKey, marshalRef(name)); err != nil {
 		return fmt.Errorf("storage: attach credential: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -454,30 +650,41 @@ func (d *Document) AttachCredential(ctx context.Context, name string, c Credenti
 	return nil
 }
 
-// ListUnverifiedBefore returns accounts that (a) are unverified and
-// (b) were created before t — the reaper's candidate set. Scans the
-// account docs; fine at this scale, gets a real query/index later.
-func (d *Document) ListUnverifiedBefore(ctx context.Context, t time.Time) ([]Account, error) {
+// ListUnverifiedBefore returns accounts that (a) are unverified
+// (missing/null acked counts as unverified) and (b) were created
+// before t — the reaper's candidate set. The table envelope created_at
+// is populated consistently on insert and compared as TIMESTAMPTZ;
+// results are oldest-first and bounded by limit.
+func (d *Document) ListUnverifiedBefore(ctx context.Context, t time.Time, limit int) ([]Account, error) {
 	if err := d.avail(); err != nil {
 		return nil, err
 	}
-	rows, err := d.pool.Query(ctx,
-		`SELECT doc::text FROM documents WHERE key LIKE 'account:%' AND (doc->>'password_acked' = 'false') AND (doc->>'created_at') < $1`,
-		t.Format(time.RFC3339Nano))
+	limit = clampListLimit(limit)
+	out := []Account{}
+	if limit == 0 {
+		return out, nil
+	}
+	rows, err := d.pool.Query(ctx, `
+		SELECT doc::text FROM documents
+		WHERE key LIKE 'account:%'
+		  AND COALESCE(doc->>'password_acked', 'false') = 'false'
+		  AND created_at < $1
+		ORDER BY created_at, key
+		LIMIT $2`,
+		t, limit)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list unverified: %w", err)
 	}
 	defer rows.Close()
 
-	out := []Account{}
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
 			return nil, fmt.Errorf("storage: list unverified: %w", err)
 		}
 		var a Account
-		if err := decodeDoc(raw, &a); err != nil {
-			return nil, fmt.Errorf("storage: list unverified: %w", err)
+		if err := decodeDocCtx("list unverified", raw, &a); err != nil {
+			return nil, err
 		}
 		out = append(out, a)
 	}

@@ -243,7 +243,7 @@ func (a *Accounts) RenameAccount(oldName, newName string) error {
 }
 
 // SetPassword replaces the hash and marks the account verified
-// (typing your own is the ack).
+// (typing your own is the ack). One hash, one atomic store write.
 func (a *Accounts) SetPassword(name, password string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -252,18 +252,14 @@ func (a *Accounts) SetPassword(name, password string) error {
 	if err != nil {
 		return err
 	}
+	hash := hashPassword(password)
 	if a.DB != nil {
-		if err := a.DB.SetPasswordHash(context.Background(), name, hashPassword(password)); err != nil {
+		if err := a.DB.SetPassword(context.Background(), name, hash, true); err != nil {
 			return err
 		}
 	}
-	acc.PasswordHash = hashPassword(password)
+	acc.PasswordHash = hash
 	acc.PasswordAcked = true
-	if a.DB != nil {
-		if err := a.DB.AckPassword(context.Background(), name); err != nil {
-			return err
-		}
-	}
 	a.mem[name] = acc
 	return nil
 }
