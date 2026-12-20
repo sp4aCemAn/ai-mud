@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
@@ -19,15 +20,40 @@ import (
 type GMEvent struct {
 	Kind string `json:"kind"` // login | death | kill | quest | loot | spawn | world | tool
 	Text string `json:"text"`
+
+	// seq is an internal monotonic cursor used by AckGMEvents to remove
+	// exactly the peeked batch even if producers appended (or the ring
+	// overflowed) between Peek and Ack. Never serialized.
+	seq uint64
 }
 
-const gmEventCap = 64 // the ring — the oldest lines fall off
+// gmEventCap bounds the event ring — the oldest lines fall off. 256
+// gives the harness a few failed cycles of headroom while keeping
+// memory bounded.
+const gmEventCap = 256
+
+// gmEventSeq orders events across all servers (only relative order per
+// server ring matters for prefix acking).
+var gmEventSeq atomic.Uint64
+
+// cloneGMEvents returns an independent copy so readers can never alias
+// the live ring backing array.
+func cloneGMEvents(in []GMEvent) []GMEvent {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]GMEvent, len(in))
+	copy(out, in)
+	return out
+}
 
 // gmNote records one event into the roundup ring (playersMu held).
 // Frontier pokes ALSO signal the harness door (the queue's trigger —
 // the explore event wakes the game master without a timer poll).
 func (s *Server) gmNote(kind, text string) {
-	s.state.gmEvents = append(s.state.gmEvents, GMEvent{Kind: kind, Text: text})
+	s.state.gmEvents = append(s.state.gmEvents, GMEvent{
+		Kind: kind, Text: text, seq: gmEventSeq.Add(1),
+	})
 	if len(s.state.gmEvents) > gmEventCap {
 		s.state.gmEvents = s.state.gmEvents[len(s.state.gmEvents)-gmEventCap:]
 	}
@@ -40,13 +66,57 @@ func (s *Server) gmNote(kind, text string) {
 }
 
 // DrainGMEvents hands the roundup to the game master and clears the
-// ring (the observer is the only reader).
+// ring (the observer is the only reader; legacy draining API).
 func (s *Server) DrainGMEvents() []GMEvent {
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
-	out := s.state.gmEvents
+	out := cloneGMEvents(s.state.gmEvents)
 	s.state.gmEvents = nil
 	return out
+}
+
+// PeekGMEvents snapshots the roundup ring WITHOUT clearing it. The
+// harness pairs this with AckGMEvents after a model turn succeeds so a
+// failed/cancelled turn never loses events.
+func (s *Server) PeekGMEvents() []GMEvent {
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	return cloneGMEvents(s.state.gmEvents)
+}
+
+// AckGMEvents removes events acknowledged by the caller (the slice
+// returned from PeekGMEvents/PeekReadout). Removal is cursor-based on
+// the internal sequence, so events appended after the peek survive and
+// duplicates/overflow cannot over-delete newer lines. Under
+// playersMu, so it serializes cleanly with gmNote producers.
+func (s *Server) AckGMEvents(acked []GMEvent) {
+	if len(acked) == 0 {
+		return
+	}
+	var maxSeq uint64
+	for _, e := range acked {
+		if e.seq > maxSeq {
+			maxSeq = e.seq
+		}
+	}
+	if maxSeq == 0 {
+		return
+	}
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	ring := s.state.gmEvents
+	keep := 0
+	for _, e := range ring {
+		if e.seq > maxSeq {
+			ring[keep] = e
+			keep++
+		}
+	}
+	if keep == 0 {
+		s.state.gmEvents = nil
+		return
+	}
+	s.state.gmEvents = append([]GMEvent(nil), ring[:keep]...)
 }
 
 // TownCard is one town's readout line for the game master's prompt.
@@ -113,16 +183,28 @@ type GMReadout struct {
 	Events  []GMEvent    `json:"events"`
 }
 
-// Observe snapshots the game master's readout (drains the event ring —
-// the harness is the only observer). NO lock is held across the inner
-// calls: WorldSummary/takePlayers take playersMu themselves
-// (non-reentrant — a double-lock here would freeze the harness goroutine).
+// Observe snapshots the game master's readout and drains the event
+// ring (legacy draining API — the harness prefers PeekReadout +
+// AckGMEvents for durability). NO lock is held across the inner calls:
+// WorldSummary/takePlayers take playersMu themselves (non-reentrant —
+// a double-lock here would freeze the harness goroutine).
 func (s *Server) Observe() GMReadout {
 	out := GMReadout{World: s.WorldSummary(""), Towns: s.Towns()}
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
-	out.Events = s.state.gmEvents
+	out.Events = cloneGMEvents(s.state.gmEvents)
 	s.state.gmEvents = nil
+	out.Terrain = s.Terrain()
+	return out
+}
+
+// PeekReadout snapshots the readout without draining the event ring.
+// Callers ack the peeked Events with AckGMEvents once the turn commits.
+func (s *Server) PeekReadout() GMReadout {
+	out := GMReadout{World: s.WorldSummary(""), Towns: s.Towns()}
+	s.playersMu.Lock()
+	defer s.playersMu.Unlock()
+	out.Events = cloneGMEvents(s.state.gmEvents)
 	out.Terrain = s.Terrain()
 	return out
 }
