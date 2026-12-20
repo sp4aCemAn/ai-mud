@@ -1,21 +1,102 @@
 # ai-mud harness configuration (the AI "game master")
 #
-# Points at any OpenAI-compatible server. Local options:
+# Optional two-stage harness: the persona turn writes lore/decisions in
+# prose (no tool schema); the interpreter turn converts that decision
+# into native tool calls from tools_path. An unreachable or rambling LLM
+# logs and idles — the game keeps serving.
+#
+# Points at any OpenAI-compatible server, including the /v1 prefix. Local:
 #   Ollama    -> base_url: http://localhost:11434/v1
 #   LM Studio -> base_url: http://localhost:1234/v1
 #   vLLM      -> base_url: http://localhost:8000/v1
+#   Cactus    -> interpreter_base_url: http://localhost:1243/v1
+#
+# Path overridable via HARNESS_CONFIG (default configs/harness.yaml).
+# Every field below (except system_prompt) can also be overridden by the
+# HARNESS_* environment variable named in its comment, which is how
+# Docker/compose retargets the container without editing this file.
+#
+# SECRETS: never commit real API keys here. Leave api_key and
+# interpreter_api_key empty in this tracked file and supply real values
+# through an untracked .env / process environment as HARNESS_API_KEY and
+# HARNESS_INTERPRETER_API_KEY. Most local servers ignore keys.
+# Compose-level secrets (POSTGRES_USER, POSTGRES_PASSWORD,
+# AIMUD_ADMIN_TOKEN) live in the same untracked .env and are not harness
+# fields; the root .env.example is owned by the docs work package (WP-26).
 #
 # Check which models you have: curl <base_url>/models
 
+# Master switch: false makes the harness loop exit immediately
+# (env HARNESS_ENABLED).
 enabled: true
+
+# Persona/provider endpoint including /v1 (env HARNESS_BASE_URL).
 base_url: http://localhost:1234/v1
-api_key: "" # most local servers ignore this
-model: google/gemma-4-e4b # must exist on the server (see /v1/models)
+
+# Bearer token for the persona host (env HARNESS_API_KEY). Leave empty
+# here; local servers usually ignore it.
+api_key: ""
+
+# Persona model; required when enabled is true (env HARNESS_MODEL) and
+# must exist on the server (see /v1/models).
+model: google/gemma-4-e4b
+
+# Optional interpreter provider (the tool-call stage). Empty base_url and
+# model mean "same endpoint and model as the persona". Setting only
+# interpreter_base_url makes interpreter_model default to model.
+# Example (cactus): http://localhost:1243/v1
+# (env HARNESS_INTERPRETER_BASE_URL).
+interpreter_base_url: ""
+
+# Interpreter model (env HARNESS_INTERPRETER_MODEL). Empty = use model.
+interpreter_model: ""
+
+# Bearer token for a separate interpreter host (env
+# HARNESS_INTERPRETER_API_KEY). When the interpreter host differs from
+# base_url, api_key is never forwarded there — even if this is empty.
+interpreter_api_key: ""
+
+# Per-request HTTP timeout, e.g. "30s" or "2m"; positive, max 10m
+# (env HARNESS_TIMEOUT).
 timeout: 30s
+
+# Sampling: temperature in [0, 2] (env HARNESS_TEMPERATURE);
+# max_tokens in [1, 32768] (env HARNESS_MAX_TOKENS).
 temperature: 0.7
 max_tokens: 512
 
-# Seed of the game-master persona. Not used by the skeleton loop yet.
+# Transient HTTP retry budget: 0 = default 2 retries, -1 disables,
+# positive capped at 10 (env HARNESS_MAX_RETRIES). Backoff base for
+# exponential retry (doubles per attempt, capped at 5s); empty = 500ms
+# (env HARNESS_RETRY_BACKOFF).
+max_retries: 2
+retry_backoff: 500ms
+
+# Successful response body cap in bytes; 0 = default 1 MiB (1048576),
+# max 64 MiB (env HARNESS_MAX_RESPONSE_BYTES).
+max_response_bytes: 1048576
+
+# Token budget across one GM cycle (persona + interpreter combined);
+# 0 = default 8192 (env HARNESS_MAX_TURN_TOKENS). Interpreter is skipped
+# once the budget is spent.
+max_turn_tokens: 8192
+
+# Heartbeat floor between GM surveys, e.g. "45s" or "2m"; must be >0,
+# max 24h (env HARNESS_CADENCE). Exploration settles trigger turns sooner.
+cadence: 45s
+
+# Quiet window after a turn (the poke-storm rail: shortest interval
+# between full model turns); "0s" disables, max 24h (env HARNESS_COOLDOWN).
+cooldown: 15s
+
+# Verb card (OpenAI function-calling JSON) for the interpreter stage.
+# Empty or missing file degrades to the single-stage text protocol
+# (env HARNESS_TOOLS_PATH).
+tools_path: configs/gm_tools.json
+
+# Seed of the game-master persona prompt (used by the persona stage; the
+# loop only appends the one-JSON-object suffix in single-stage mode). Not
+# an env override — edit here or point HARNESS_CONFIG at another file.
 system_prompt: >
   You are the game master of a multiplayer text dungeon.
   Maintain a consistent world, narrate events, and track ongoing state.
