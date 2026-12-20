@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // --- unit tests (no database required) --------------------------------------
@@ -170,43 +172,14 @@ func TestZeroRelationalWorldGuards(t *testing.T) {
 //	STORAGE_INTEGRATION=1 go test ./internal/storage -v -run TestIntegrationWorlds
 func TestIntegrationWorlds(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	rel := isolatedRelational(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	rel, err := connectPostgres(ctx, cfg.PostgresDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	// rel.Close() runs inside the t.Cleanup, AFTER the deletes
-
-	// unique names per run (name is UNIQUE across the table).
-	// CLEANUP TRUTH: the test context dies with the test — cleanups run
-	// on a FRESH background ctx, or the deletes silently fail and leak
-	// rows (a leaked activated test world flips the live world's
-	// is_active flag via the one-active invariant. Ship bug once).
-	// Also: the previously-active running world gets its activation
-	// RESTORED (a storage test must not take down the served game), and
-	// rel.Close() runs INSIDE the cleanup AFTER the deletes (an early
-	// close sealed the pool and made every cleanup query fail silently).
-	unique := fmt.Sprintf("testworld-%d", time.Now().UnixNano())
-	priorActive, _ := rel.ActiveWorld(ctx)
-	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 30*time.Second)
-	t.Cleanup(func() {
-		defer cancelCleanup()
-		cards, _ := rel.ListWorlds(cleanupCtx)
-		for _, c := range cards {
-			if strings.Contains(c.Name, "testworld-") || strings.Contains(c.Name, "narrtest-") {
-				_ = rel.DeleteWorld(cleanupCtx, c.ID)
-			}
-		}
-		// restore whatever was the active world before the test ran
-		// (ActivateWorld's one-active invariant clears everyone)
-		if priorActive.ID != 0 {
-			_ = rel.ActivateWorld(cleanupCtx, priorActive.ID)
-		}
-		rel.Close()
-	})
+	// Isolated schema per test: cleanup closes the pool and drops only the
+	// exact generated schema on a fresh bounded context, so the live/public
+	// world and its active flag are never touched or leaked into.
+	unique := fmt.Sprintf("wp19-world-%d", time.Now().UnixNano())
 
 	// --- create + fetch ---
 	w1 := &World{Name: unique, Seed: 424242, WW: 98, WH: 25, SpawnX: 10, SpawnY: 11}
@@ -410,28 +383,17 @@ func stateHP(t *testing.T, raw json.RawMessage) float64 {
 //	STORAGE_INTEGRATION=1 go test ./internal/storage -v -run TestIntegrationNarrCommits
 func TestIntegrationNarrCommits(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	rel := isolatedRelational(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	rel, err := connectPostgres(ctx, cfg.PostgresDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-
-	// a throwaway world row holds the cascade (narr_revisions deletes
-	// with its world — no cross-test residue). The delete runs on a
-	// FRESH ctx (the test's ctx may be dead by cleanup time) and the
-	// pool closes AFTER it.
-	var w *World = &World{Name: fmt.Sprintf("narrtest-%d", time.Now().UnixNano()),
+	// A throwaway world row in the private schema holds the cascade; the
+	// schema cleanup drops the whole isolated namespace afterwards.
+	w := &World{Name: fmt.Sprintf("wp19-narr-%d", time.Now().UnixNano()),
 		Seed: 1, WW: 40, WH: 12, IsActive: false}
 	if err := rel.CreateWorld(ctx, w); err != nil {
 		t.Fatalf("create world: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = rel.DeleteWorld(context.Background(), w.ID)
-		rel.Close()
-	})
 
 	n := NewNarrCommits(rel, w.ID)
 	key := "narr:town:1:Vex"
@@ -486,8 +448,22 @@ func TestIntegrationNarrCommits(t *testing.T) {
 	if seen != 3 {
 		t.Fatalf("expected 3 committed revisions, got %d", seen)
 	}
-	// 4: deleting the world cascades the lore chain away (t.Cleanup did it
-	// — alive here: the rows survived until cleanup ran)
+	if err := rows.Err(); err != nil {
+		t.Fatalf("chain rows: %v", err)
+	}
+	rows.Close()
+	// 4: deleting the world cascades the lore chain away.
+	if err := rel.DeleteWorld(ctx, w.ID); err != nil {
+		t.Fatalf("delete world: %v", err)
+	}
+	var remaining int
+	if err := rel.pool.QueryRow(ctx,
+		`SELECT count(*) FROM narr_revisions WHERE world_id = $1`, w.ID).Scan(&remaining); err != nil {
+		t.Fatalf("count narr revisions after cascade: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected narr_revisions to cascade with world delete, got %d rows", remaining)
+	}
 }
 
 // TestIntegrationNarrCommitsConcurrent pins the atomic tip commit: N
@@ -497,26 +473,15 @@ func TestIntegrationNarrCommits(t *testing.T) {
 //	STORAGE_INTEGRATION=1 go test ./internal/storage -run TestIntegrationNarrCommitsConcurrent -count=1
 func TestIntegrationNarrCommitsConcurrent(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	rel := isolatedRelational(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	rel, err := connectPostgres(ctx, cfg.PostgresDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	w := &World{Name: fmt.Sprintf("wp09narr-%d", time.Now().UnixNano()),
+	w := &World{Name: fmt.Sprintf("wp19-narr-race-%d", time.Now().UnixNano()),
 		Seed: 1, WW: 40, WH: 12, SpawnX: 0, SpawnY: 0}
 	if err := rel.CreateWorld(ctx, w); err != nil {
-		rel.Close()
 		t.Fatalf("create world: %v", err)
 	}
-	t.Cleanup(func() {
-		cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer ccancel()
-		_ = rel.DeleteWorld(cctx, w.ID)
-		rel.Close()
-	})
 
 	n := NewNarrCommits(rel, w.ID)
 	key := "narr:town:wp09:concurrent"
@@ -581,27 +546,9 @@ func TestIntegrationNarrCommitsConcurrent(t *testing.T) {
 //	STORAGE_INTEGRATION=1 go test ./internal/storage -run TestIntegrationWorldValidationOrderingConcurrency -count=1
 func TestIntegrationWorldValidationOrderingConcurrency(t *testing.T) {
 	integrationEnabled(t)
-	cfg := testCfg()
+	rel := isolatedRelational(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-
-	rel, err := connectPostgres(ctx, cfg.PostgresDSN, cfg)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	priorActive, _ := rel.ActiveWorld(ctx)
-	var created []int64
-	t.Cleanup(func() {
-		cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer ccancel()
-		for _, id := range created {
-			_ = rel.DeleteWorld(cctx, id)
-		}
-		if priorActive.ID != 0 {
-			_ = rel.ActivateWorld(cctx, priorActive.ID)
-		}
-		rel.Close()
-	})
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	// --- CreateWorld validation rejects invalid dims/spawn/nil ---
@@ -643,18 +590,15 @@ func TestIntegrationWorldValidationOrderingConcurrency(t *testing.T) {
 	if wins != 1 || raceWorld == nil || raceWorld.ID == 0 {
 		t.Fatalf("concurrent CreateWorld: winners=%d errs=%v", wins, errs)
 	}
-	created = append(created, raceWorld.ID)
 
 	w1 := &World{Name: "wp09-world-a-" + suffix, Seed: 11, WW: 40, WH: 12, SpawnX: 5, SpawnY: 5}
 	if err := rel.CreateWorld(ctx, w1); err != nil {
 		t.Fatalf("create world a: %v", err)
 	}
-	created = append(created, w1.ID)
 	w2 := &World{Name: "wp09-world-b-" + suffix, Seed: 22, WW: 40, WH: 12, SpawnX: 5, SpawnY: 5}
 	if err := rel.CreateWorld(ctx, w2); err != nil {
 		t.Fatalf("create world b: %v", err)
 	}
-	created = append(created, w2.ID)
 
 	// --- UpsertObject validation ---
 	if err := rel.UpsertObject(ctx, nil); err == nil {
@@ -782,5 +726,122 @@ func TestIntegrationWorldValidationOrderingConcurrency(t *testing.T) {
 	still, err := rel.ActiveWorld(ctx)
 	if err != nil || still.ID != active.ID {
 		t.Fatalf("failed ActivateWorld changed active world: %+v err=%v", still, err)
+	}
+}
+
+// TestIntegrationSchemaConstraintsAndMigration exercises the additive DB
+// constraints, one-active partial unique index, narr revision uniqueness, and
+// migration idempotence inside an isolated schema.
+func TestIntegrationSchemaConstraintsAndMigration(t *testing.T) {
+	integrationEnabled(t)
+	rel := isolatedRelational(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Running migrations again on an already-migrated schema is idempotent.
+	if err := rel.migrate(ctx); err != nil {
+		t.Fatalf("second migrate on isolated schema: %v", err)
+	}
+	for _, c := range []struct {
+		name  string
+		table string
+	}{
+		{"worlds_dims_check", "worlds"},
+		{"world_objects_radius_check", "world_objects"},
+	} {
+		var validated bool
+		if err := rel.pool.QueryRow(ctx, `
+			SELECT convalidated FROM pg_constraint
+			WHERE conname = $1 AND conrelid = $2::regclass`, c.name, c.table).Scan(&validated); err != nil {
+			t.Fatalf("inspect constraint %s: %v", c.name, err)
+		}
+		if !validated {
+			t.Fatalf("constraint %s not validated on clean isolated schema", c.name)
+		}
+	}
+
+	// DB-level CHECK constraints reject bad dims/radius even when the
+	// application validation layer is bypassed.
+	if _, err := rel.pool.Exec(ctx,
+		`INSERT INTO worlds (name, seed, ww, wh) VALUES ($1, 1, 10, 12)`, "wp19-bad-dims"); sqlState(err) != "23514" {
+		t.Fatalf("DB invalid world dims: want check violation 23514, got %v", err)
+	}
+	w := &World{Name: "wp19-constraint-world", Seed: 1, WW: 40, WH: 12, SpawnX: 0, SpawnY: 0}
+	if err := rel.CreateWorld(ctx, w); err != nil {
+		t.Fatalf("create constraint world: %v", err)
+	}
+	if _, err := rel.pool.Exec(ctx,
+		`INSERT INTO world_objects (world_id, kind, radius) VALUES ($1, 'village', 65)`, w.ID); sqlState(err) != "23514" {
+		t.Fatalf("DB invalid object radius: want check violation 23514, got %v", err)
+	}
+
+	// Partial unique index enforces at most one active world at the DB level.
+	w2 := &World{Name: "wp19-constraint-world-b", Seed: 2, WW: 40, WH: 12, SpawnX: 0, SpawnY: 0}
+	if err := rel.CreateWorld(ctx, w2); err != nil {
+		t.Fatalf("create second constraint world: %v", err)
+	}
+	if err := rel.ActivateWorld(ctx, w.ID); err != nil {
+		t.Fatalf("activate first constraint world: %v", err)
+	}
+	if _, err := rel.pool.Exec(ctx,
+		`UPDATE worlds SET is_active = true WHERE id = $1`, w2.ID); sqlState(err) != "23505" {
+		t.Fatalf("second active world direct update: want unique violation 23505, got %v", err)
+	}
+	active, err := rel.ActiveWorld(ctx)
+	if err != nil || active.ID != w.ID {
+		t.Fatalf("failed second activation changed active world: %+v err=%v", active, err)
+	}
+
+	// UNIQUE (world_id, key, rev) rejects a duplicate narration revision.
+	if _, err := rel.pool.Exec(ctx, `
+		INSERT INTO narr_revisions (world_id, key, rev, base_rev, payload)
+		VALUES ($1, 'narr:constraint', 1, 0, '{}'::jsonb)`, w.ID); err != nil {
+		t.Fatalf("insert first narr revision: %v", err)
+	}
+	if _, err := rel.pool.Exec(ctx, `
+		INSERT INTO narr_revisions (world_id, key, rev, base_rev, payload)
+		VALUES ($1, 'narr:constraint', 1, 0, '{}'::jsonb)`, w.ID); sqlState(err) != "23505" {
+		t.Fatalf("duplicate narr revision: want unique violation 23505, got %v", err)
+	}
+}
+
+// TestIntegrationMigrationPrecheckStopsOnDuplicates simulates pre-existing
+// duplicate rows in an isolated schema (by dropping the unique constraint
+// there) and verifies the OA-6 precheck refuses rather than deleting rows.
+func TestIntegrationMigrationPrecheckStopsOnDuplicates(t *testing.T) {
+	integrationEnabled(t)
+	rel := isolatedRelational(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var uniqueNameConstraint string
+	if err := rel.pool.QueryRow(ctx, `
+		SELECT conname FROM pg_constraint
+		WHERE conrelid = 'worlds'::regclass AND contype = 'u'
+		ORDER BY conname LIMIT 1`).Scan(&uniqueNameConstraint); err != nil {
+		t.Fatalf("find worlds unique name constraint: %v", err)
+	}
+	if _, err := rel.pool.Exec(ctx,
+		`ALTER TABLE worlds DROP CONSTRAINT `+pgx.Identifier{uniqueNameConstraint}.Sanitize()); err != nil {
+		t.Fatalf("drop unique name constraint in isolated schema: %v", err)
+	}
+	for _, seed := range []int64{1, 2} {
+		if _, err := rel.pool.Exec(ctx, `
+			INSERT INTO worlds (name, seed, ww, wh, spawn_x, spawn_y)
+			VALUES ('wp19-duplicate', $1, 40, 12, 0, 0)`, seed); err != nil {
+			t.Fatalf("insert duplicate world seed=%d: %v", seed, err)
+		}
+	}
+	err := rel.precheckUniqueInvariants(ctx)
+	if err == nil || !strings.Contains(err.Error(), "worlds.name duplicates") {
+		t.Fatalf("precheck should refuse duplicate worlds.name, got %v", err)
+	}
+	var kept int
+	if err := rel.pool.QueryRow(ctx,
+		`SELECT count(*) FROM worlds WHERE name = 'wp19-duplicate'`).Scan(&kept); err != nil {
+		t.Fatalf("count precheck rows: %v", err)
+	}
+	if kept != 2 {
+		t.Fatalf("precheck must never delete rows: kept=%d want 2", kept)
 	}
 }
