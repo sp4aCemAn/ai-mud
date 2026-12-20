@@ -121,12 +121,7 @@ func spawnWorldBase(s *Server, seed int64, ww, wh int) {
 	sx, sy = sx+w.wx0, sy+w.wy0
 	if !hadLand {
 		// Degenerate all-water world: guarantee a walkable spawn.
-		if !w.walkableAt(sx, sy) {
-			if !w.setTileAbsolute(sx, sy, tileField) {
-				sx, sy = w.wx0, w.wy0
-				_ = w.setTileAbsolute(sx, sy, tileField)
-			}
-		}
+		sx, sy = w.ensureWalkableAt(sx, sy)
 		slog.Warn("world generated all water — carved a walkable spawn",
 			"seed", seed, "spawn", fmt.Sprintf("%d,%d", sx, sy))
 	}
@@ -200,21 +195,7 @@ func (s *Server) replayContentReared(base uint64) {
 	// first pass: terrain edits (they can open or close tiles, including
 	// negative absolute coords), then village door marks land on top so
 	// gates always win.
-	for _, o := range s.objects {
-		if o.Kind == storage.ObjectEdit {
-			_ = s.applyTerrainEditRow(w, o)
-		}
-	}
-	for _, o := range s.objects {
-		if o.Kind == storage.ObjectVillage {
-			w.stampGateTile(o.HomeX, o.HomeY)
-		}
-	}
-	for _, o := range s.townRows {
-		if o.Kind == storage.ObjectVillage {
-			w.stampGateTile(o.HomeX, o.HomeY)
-		}
-	}
+	s.reapplyAuthored(w)
 
 	// Validate/repair the persisted spawn now that edits are applied:
 	// bounds-check it against the clamped record dims and walkability,
@@ -222,10 +203,7 @@ func (s *Server) replayContentReared(base uint64) {
 	s.resolveReplaySpawn(w, spec)
 	w.recomputeRegion(w.spawnX, w.spawnY)
 	if !w.walkableAt(w.spawnX, w.spawnY) {
-		if !w.setTileAbsolute(w.spawnX, w.spawnY, tileField) {
-			w.spawnX, w.spawnY = w.wx0, w.wy0
-			_ = w.setTileAbsolute(w.spawnX, w.spawnY, tileField)
-		}
+		w.spawnX, w.spawnY = w.ensureWalkableAt(w.spawnX, w.spawnY)
 		w.recomputeRegion(w.spawnX, w.spawnY)
 	}
 	w.changed()
@@ -246,24 +224,14 @@ func (s *Server) replayContentReared(base uint64) {
 			if w.tileAt(x, y) == tileGate && s.townAt(x, y) != 0 {
 				x, y = w.pickRegionSpot(w.spawnX, w.spawnY, 3)
 			}
-			count, level := groupStats(o)
-			if e, ok := w.spawnEnemyAt(o.Name, count, level, x, y); ok {
-				if oldID, reuse := oldEnemyID[o.ID]; reuse && o.ID != 0 {
-					if _, taken := w.enemies[oldID]; !taken {
-						delete(w.enemies, e.ID)
-						e.ID = oldID
-						w.enemies[oldID] = e
-					}
-				}
-				e.ObjID = o.ID
-			}
+			oldID, reuse := oldEnemyID[o.ID]
+			w.spawnAuthoredEnemy(o, x, y, oldID, reuse)
 			w.changed()
 		case storage.ObjectMerchant, storage.ObjectVillage, storage.ObjectNPCGroup:
 			// one merchant dot is serviced by the shop engine; the
 			// first friendly placement takes the keeper position and
 			// later friendly rows await their own shop identities.
-			if !npcPlaced {
-				w.npcDot = Dot{X: x, Y: y, Kind: "npc", Count: 1, Name: o.Name, ObjID: o.ID}
+			if !npcPlaced && w.placeFriendlyDot(o, x, y) {
 				npcPlaced = true
 				w.changed()
 			}
@@ -399,12 +367,7 @@ func (s *Server) resolveReplaySpawn(w *worldState, spec *WorldSpec) {
 	}
 
 	sx, sy := w.pickSpawnAbs()
-	if !w.walkableAt(sx, sy) {
-		if !w.setTileAbsolute(sx, sy, tileField) {
-			sx, sy = w.wx0, w.wy0
-			_ = w.setTileAbsolute(sx, sy, tileField)
-		}
-	}
+	sx, sy = w.ensureWalkableAt(sx, sy)
 	w.spawnX, w.spawnY = sx, sy
 	badX, badY := 0, 0
 	if spec != nil {
@@ -462,6 +425,18 @@ func decodeTerrainDeltas(raw json.RawMessage) ([]terrainDelta, error) {
 	return deltas, nil
 }
 
+// decodeTerrainEditRow decodes one authored edit row, logging and
+// skipping malformed rows consistently across replay/growth/direct paths.
+func decodeTerrainEditRow(o storage.WorldObject) ([]terrainDelta, bool) {
+	deltas, err := decodeTerrainDeltas(o.Tiles)
+	if err != nil {
+		slog.Warn("skipping malformed terrain edit row",
+			"id", o.ID, "name", o.Name, "err", err)
+		return nil, false
+	}
+	return deltas, true
+}
+
 // applyTerrainEditRow applies one edit row's deltas at their absolute
 // coordinates (negative coords included). Malformed rows are logged and
 // skipped; the caller owns version bumps. Reports whether any tile
@@ -470,10 +445,8 @@ func (s *Server) applyTerrainEditRow(w *worldState, o storage.WorldObject) bool 
 	if w == nil {
 		return false
 	}
-	deltas, err := decodeTerrainDeltas(o.Tiles)
-	if err != nil {
-		slog.Warn("skipping malformed terrain edit row",
-			"id", o.ID, "name", o.Name, "err", err)
+	deltas, ok := decodeTerrainEditRow(o)
+	if !ok {
 		return false
 	}
 	return applyTerrainDeltas(w, deltas)
@@ -569,10 +542,8 @@ func (s *Server) applyTerrainEdit(o storage.WorldObject) {
 		return
 	}
 	w := s.state
-	deltas, err := decodeTerrainDeltas(o.Tiles)
-	if err != nil {
-		slog.Warn("skipping malformed terrain edit row",
-			"id", o.ID, "name", o.Name, "err", err)
+	deltas, ok := decodeTerrainEditRow(o)
+	if !ok {
 		return
 	}
 	points := make([][2]int, 0, len(deltas))

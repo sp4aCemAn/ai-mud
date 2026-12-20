@@ -669,6 +669,34 @@ func toObjectRow(spec ObjectSpec, worldID int64) (storage.WorldObject, error) {
 	}, nil
 }
 
+// spawnAuthoredEnemy spawns one authored enemy_group row at (x,y) and
+// stamps its row ID. When reuse is true and the row has a persisted ID,
+// a surviving live enemy ID (oldID) is preserved so open fights keep
+// pointing at the same enemy across replay.
+func (w *worldState) spawnAuthoredEnemy(o storage.WorldObject, x, y, oldID int, reuse bool) {
+	count, level := groupStats(o)
+	if e, ok := w.spawnEnemyAt(o.Name, count, level, x, y); ok {
+		if reuse && o.ID != 0 {
+			if _, taken := w.enemies[oldID]; !taken {
+				delete(w.enemies, e.ID)
+				e.ID = oldID
+				w.enemies[oldID] = e
+			}
+		}
+		e.ObjID = o.ID
+	}
+}
+
+// placeFriendlyDot installs the keeper dot if no friendly placement has
+// claimed it yet; reports whether it was installed.
+func (w *worldState) placeFriendlyDot(o storage.WorldObject, x, y int) bool {
+	if w.npcDot.X >= 0 {
+		return false
+	}
+	w.npcDot = Dot{X: x, Y: y, Kind: "npc", Count: 1, Name: o.Name, ObjID: o.ID}
+	return true
+}
+
 // applyObject puts one authored row on the live world (the PlaceObject
 // fast path — the same switch replayContentLocked runs after regen).
 func (s *Server) applyObject(o storage.WorldObject, x, y int) {
@@ -677,14 +705,10 @@ func (s *Server) applyObject(o storage.WorldObject, x, y int) {
 	case storage.ObjectEdit:
 		s.applyTerrainEdit(o)
 	case storage.ObjectEnemyGroup:
-		count, level := groupStats(o)
-		if e, ok := w.spawnEnemyAt(o.Name, count, level, x, y); ok {
-			e.ObjID = o.ID
-		}
+		w.spawnAuthoredEnemy(o, x, y, 0, false)
 	case storage.ObjectMerchant, storage.ObjectVillage, storage.ObjectNPCGroup:
-		if w.npcDot.X < 0 { // first friendly placement takes the keeper dot
-			w.npcDot = Dot{X: x, Y: y, Kind: "npc", Count: 1, Name: o.Name, ObjID: o.ID}
-		}
+		// first friendly placement takes the keeper dot
+		w.placeFriendlyDot(o, x, y)
 	}
 	w.changed()
 }

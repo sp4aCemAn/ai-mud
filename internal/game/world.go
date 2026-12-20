@@ -276,6 +276,20 @@ func (w *worldState) setTileAbsolute(x, y int, g rune) bool {
 	return true
 }
 
+// ensureWalkableAt returns (x,y) if walkable, otherwise carves field
+// there inside the served rect and falls back to the rect origin when
+// the coordinate is out of bounds. Used by spawn/replay fallbacks.
+func (w *worldState) ensureWalkableAt(x, y int) (int, int) {
+	if w.walkableAt(x, y) {
+		return x, y
+	}
+	if !w.setTileAbsolute(x, y, tileField) {
+		x, y = w.wx0, w.wy0
+		_ = w.setTileAbsolute(x, y, tileField)
+	}
+	return x, y
+}
+
 // carveWaterAbsolute replaces a water tile with g inside the served
 // rect, reporting whether anything changed.
 func (w *worldState) carveWaterAbsolute(x, y int, g rune) bool {
