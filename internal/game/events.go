@@ -27,8 +27,8 @@ type SpawnEnemyGroupSpec struct {
 // SERVER's absorb/walkable rails run here (the owner method performs
 // the world touches; the value receiver only validates paths).
 func (s SpawnEnemyGroupSpec) valid(w *worldState) error {
-	if s.Name == "" {
-		return errors.New("name required")
+	if _, err := sanitizeDisplayName(s.Name, displayNameMaxRunes); err != nil {
+		return err
 	}
 	if s.Count <= 0 || s.Count > 12 {
 		return errors.New("count out of range 1..12")
@@ -59,6 +59,13 @@ func (s *Server) SpawnEnemyGroup(spec SpawnEnemyGroupSpec) (Enemy, error) {
 	if err := spec.valid(w); err != nil {
 		return Enemy{}, err
 	}
+	// valid() already checked the name; normalize whitespace so the live
+	// dot and persisted row carry the same canonical display name.
+	cleanName, err := sanitizeDisplayName(spec.Name, displayNameMaxRunes)
+	if err != nil {
+		return Enemy{}, err
+	}
+	spec.Name = cleanName
 	x, y := 0, 0
 	if spec.X == nil || spec.Y == nil {
 		x, y = w.randomSpot()
@@ -123,8 +130,12 @@ func (s *Server) DespawnEnemy(id int) bool {
 }
 
 // Announce pushes a global line into every player's event log. The AI
-// narrates through this; players see it in the world log pane.
+// narrates through this, GMAnnounce forwards here, and the HTTP surface
+// calls it directly, so the sanitize + 200-byte rune-safe cap lives on
+// this path: no caller can slip terminal controls or oversized lines
+// into the log. Players see the line in the world log pane.
 func (s *Server) Announce(text string) {
+	text = sanitizeAnnounce(text)
 	if text == "" {
 		return
 	}
