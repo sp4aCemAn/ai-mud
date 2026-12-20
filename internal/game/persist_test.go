@@ -273,3 +273,123 @@ func TestReplayVillageGateSurvivesTerrainEdit(t *testing.T) {
 		})
 	}
 }
+
+// --- WP-13 replay validation & negative coordinates ---------------------------
+
+func TestReplayPreservesNegativeAnchorAndTerrainEdit(t *testing.T) {
+	s := NewServerWorld(WorldSpec{
+		Name: "negative replay", Seed: 20260909, WW: WorldW, WH: WorldH,
+		Objects: []storage.WorldObject{
+			{
+				ID: 31, Kind: storage.ObjectEdit, Name: "neg road",
+				Tiles: json.RawMessage(`[{"x":-2,"y":-3,"g":","},{"x":-3,"y":-3,"g":"."}]`),
+			},
+			{
+				ID: 32, Kind: storage.ObjectEnemyGroup, Name: "negative band",
+				HomeX: -2, HomeY: -3, Payload: json.RawMessage(`{"count":1,"level":1}`),
+			},
+		},
+	})
+
+	if got := s.state.tileAt(-2, -3); got != ',' {
+		t.Fatalf("negative terrain edit not applied at -2,-3: tile %q", string(got))
+	}
+	if got := s.state.tileAt(-3, -3); got != '.' {
+		t.Fatalf("second negative terrain edit not applied at -3,-3: tile %q", string(got))
+	}
+	if s.state.wx0 > -2 || s.state.wy0 > -3 {
+		t.Fatalf("served rect did not expand to negative content: origin (%d,%d)",
+			s.state.wx0, s.state.wy0)
+	}
+
+	sum := s.WorldSummary("")
+	found := false
+	for _, e := range s.Enemies() {
+		if e.Name != "negative band" {
+			continue
+		}
+		found = true
+		if e.X != -2 || e.Y != -3 {
+			t.Fatalf("negative authored anchor relocated: got (%d,%d), want (-2,-3) (spawn %d,%d)",
+				e.X, e.Y, sum.SpawnX, sum.SpawnY)
+		}
+	}
+	if !found {
+		t.Fatal("negative authored enemy group missing from replay")
+	}
+}
+
+func TestPersistedDimsClampedSafely(t *testing.T) {
+	cases := []struct {
+		name   string
+		ww, wh int
+	}{
+		{name: "zero", ww: 0, wh: 0},
+		{name: "negative", ww: -50, wh: -20},
+		{name: "oversized", ww: MaxW + 50, wh: MaxH + 50},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewServerWorld(WorldSpec{
+				Name: "dim " + tc.name, Seed: 20260909, WW: tc.ww, WH: tc.wh,
+			})
+			w := s.state
+			if w.ww < MinW || w.ww > MaxW || w.wh < MinH || w.wh > MaxH {
+				t.Fatalf("dims not clamped: got %dx%d", w.ww, w.wh)
+			}
+			if len(w.tiles) != w.wh {
+				t.Fatalf("tile rows mismatch: %d rows for height %d", len(w.tiles), w.wh)
+			}
+			if !w.walkableAt(w.spawnX, w.spawnY) {
+				t.Fatalf("spawn not walkable after dim clamp: (%d,%d)", w.spawnX, w.spawnY)
+			}
+			if len(w.region) == 0 || !w.regionContains(w.spawnX, w.spawnY) {
+				t.Fatalf("region invalid after dim clamp: len=%d spawn=(%d,%d)",
+					len(w.region), w.spawnX, w.spawnY)
+			}
+		})
+	}
+}
+
+func TestPersistedMalformedRowsAndSpawnSafe(t *testing.T) {
+	s := NewServerWorld(WorldSpec{
+		Name: "malformed rows", Seed: 20260909, WW: WorldW, WH: WorldH,
+		SpawnX: -9, SpawnY: 1 << 20, // out-of-range persisted spawn
+		Objects: []storage.WorldObject{
+			{ID: 1, Kind: storage.ObjectEdit, Name: "bad json", Tiles: json.RawMessage(`{"not":"array"}`)},
+			{ID: 2, Kind: storage.ObjectEdit, Name: "bad glyph", Tiles: json.RawMessage(`[{"x":0,"y":0,"g":"\u001b"}]`)},
+			{ID: 3, Kind: storage.ObjectEnemyGroup, Name: "far group", HomeX: 1 << 30, HomeY: -(1 << 30), Payload: json.RawMessage(`not-json`)},
+			{ID: 4, Kind: storage.ObjectVillage, Name: "huge radius", HomeX: 8, HomeY: 4, Radius: 1 << 40, Payload: json.RawMessage(`{}`)},
+			{ID: 5, Kind: "bogus", Name: "unknown kind"},
+		},
+	})
+	w := s.state
+	if !w.walkableAt(w.spawnX, w.spawnY) {
+		t.Fatalf("invalid persisted spawn was not repaired to walkable: (%d,%d)", w.spawnX, w.spawnY)
+	}
+	if w.spawnX < 0 || w.spawnY < 0 || w.spawnX >= WorldW || w.spawnY >= WorldH {
+		t.Fatalf("repaired spawn outside boot rect: (%d,%d)", w.spawnX, w.spawnY)
+	}
+	if w.ww > MaxW || w.wh > MaxH {
+		t.Fatalf("malformed far anchor forced unbounded growth: %dx%d", w.ww, w.wh)
+	}
+	for _, row := range w.tiles {
+		for _, r := range row {
+			if r == '\x1b' {
+				t.Fatal("malformed control glyph was applied to terrain")
+			}
+		}
+	}
+	for _, o := range s.Objects() {
+		if o.Kind == "bogus" {
+			t.Fatalf("unknown persisted object kind survived replay: %+v", o)
+		}
+	}
+	row, ok := s.townRows[4]
+	if !ok || row.Radius > maxReplayObjectRadius {
+		t.Fatalf("persisted village radius not clamped: ok=%v radius=%d", ok, row.Radius)
+	}
+	if tc := s.DebugTown(4); tc == nil {
+		t.Fatal("clamped persisted village failed to build")
+	}
+}

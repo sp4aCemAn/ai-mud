@@ -15,16 +15,31 @@ import (
 // coarse lattice (one value per 2×2 tiles), the same Gaussian blur
 // passes, the same heightGlyph thresholds as the old finite board.
 
-const chunkSize = 32 // tiles per chunk edge
-const blurMargin = 4 // the 2-run blur reaches this many tiles out
+const (
+	chunkSize = 32 // tiles per chunk edge
+	// blurPassesPerAxis is the number of separable passes per axis
+	// (h,v,h,v in genChunk); the pad margin is derived from the
+	// compile-time kernel radius so the trimmed chunk interior is
+	// unaffected by the padded window's edges.
+	blurPassesPerAxis = 2
+	blurMargin        = blurPassesPerAxis * blurKernelRadius
+	// chunkCacheCap bounds worldState.chunks so long growth runs cannot
+	// retain every generated chunk forever. Evicted chunks regenerate
+	// identically because generation is a pure function of seed+coords.
+	chunkCacheCap = 64
+)
 
 // tileAt returns the absolute tile's glyph without growing.
 func (w *worldState) tileAt(x, y int) rune {
 	lx, ly := x-w.wx0, y-w.wy0
-	if ly < 0 || ly >= len(w.tiles) || lx < 0 || lx >= len([]rune(w.tiles[ly])) {
+	if ly < 0 || ly >= len(w.tiles) {
 		return tileWater // off-plane tiles render as wall/water
 	}
-	return []rune(w.tiles[ly])[lx]
+	row := []rune(w.tiles[ly])
+	if lx < 0 || lx >= len(row) {
+		return tileWater
+	}
+	return row[lx]
 }
 
 // walkableAt is the absolute-coordinate walk check; relative walkable()
@@ -70,31 +85,29 @@ func fieldAt(seed int64, x, y int) float64 {
 }
 
 // blurPass smooths one axis with the shared kernel (the separable
-// blur; the old finite board runs the same filter twice).
+// blur; the old finite board runs the same filter twice). Edges clamp
+// to the nearest in-bounds sample (weights still sum to 1) and empty
+// or ragged rows are guarded so a malformed field cannot panic.
 func blurPass(f [][]float64, axis int) [][]float64 {
 	out := make([][]float64, len(f))
+	if len(f) == 0 || len(blurKernel) == 0 {
+		return out
+	}
 	for y := range f {
-		out[y] = make([]float64, len(f[0]))
-		for x := range f[0] {
+		width := len(f[y])
+		out[y] = make([]float64, width)
+		for x := 0; x < width; x++ {
 			acc := 0.0
-			for k, kw := range blurKernel {
-				idx := x + k - len(blurKernel)/2
-				if axis == 1 {
-					idx = y + k - len(blurKernel)/2
-				}
-				if idx < 0 {
-					continue
-				}
-				if axis == 0 && idx >= len(f[0]) {
-					continue
-				}
-				if axis == 1 && idx >= len(f) {
-					continue
-				}
+			for k := -blurKernelRadius; k <= blurKernelRadius; k++ {
+				kw := blurKernel[k+blurKernelRadius]
 				if axis == 0 {
+					idx := clamp(x+k, 0, width-1)
 					acc += f[y][idx] * kw
 				} else {
-					acc += f[idx][x] * kw
+					iy := clamp(y+k, 0, len(f)-1)
+					if x < len(f[iy]) {
+						acc += f[iy][x] * kw
+					}
 				}
 			}
 			out[y][x] = acc
@@ -129,10 +142,11 @@ func chunkOf(x, y int) (int, int) {
 // chunkKey names one chunk row set in the generation cache.
 type chunkKey struct{ cx, cy int }
 
-// genChunk builds one chunk's tile rows: blur the field twice over a
-// padded window, trim, threshold with the shared heightGlyph. The
-// 2-run of blurPass (h,v,h,v) reaches ±4 tiles, so the margin makes
-// neighboring chunks agree along their shared edges. Cached.
+// genChunk builds one chunk's tile rows: blur the field over a padded
+// window, trim, threshold with the shared heightGlyph. blurMargin is
+// blurPassesPerAxis*blurKernelRadius, matching the h,v,h,v blur reach,
+// so neighboring chunks agree along their shared edges. Cached with a
+// bounded size; evicted chunks regenerate identically.
 func genChunk(seed int64, cache map[chunkKey][]string, cx, cy int) []string {
 	key := chunkKey{cx, cy}
 	if c, ok := cache[key]; ok {
@@ -151,7 +165,11 @@ func genChunk(seed int64, cache map[chunkKey][]string, cx, cy int) []string {
 		}
 	}
 
-	smooth := blurPass(blurPass(blurPass(blurPass(field, 0), 1), 0), 1)
+	smooth := field
+	for i := 0; i < blurPassesPerAxis; i++ {
+		smooth = blurPass(smooth, 0)
+		smooth = blurPass(smooth, 1)
+	}
 
 	rows := make([]string, chunkSize)
 	for y := 0; y < chunkSize; y++ {
@@ -162,6 +180,14 @@ func genChunk(seed int64, cache map[chunkKey][]string, cx, cy int) []string {
 		rows[y] = string(row)
 	}
 	if cache != nil {
+		if cache[key] != nil {
+			// Another caller populated the same key concurrently on a
+			// shared map: keep its identical deterministic rows.
+			return cache[key]
+		}
+		if len(cache) >= chunkCacheCap {
+			clear(cache)
+		}
 		cache[key] = rows
 	}
 	return rows
@@ -171,6 +197,9 @@ func genChunk(seed int64, cache map[chunkKey][]string, cx, cy int) []string {
 // chunk generation — the world is infinite from the first bytes; the
 // "board" is just the first slice of the plane.
 func genBoard(cache map[chunkKey][]string, seed int64, ww, wh int) []string {
+	if ww <= 0 || wh <= 0 {
+		return nil
+	}
 	rows := make([]string, wh)
 	for y := 0; y < wh; y++ {
 		var b strings.Builder
