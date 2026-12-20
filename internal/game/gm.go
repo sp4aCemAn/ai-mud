@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sp4aceman/ai-mud/internal/storage"
 )
@@ -95,10 +96,11 @@ func (s *Server) Towns() []TownCard {
 }
 
 // TrackSpawn finds a town's live layout for the GM (nil when unbuilt).
+// Returns an independent copy so callers cannot mutate live town state.
 func (s *Server) TrackSpawn(townID int64) *TownState {
 	s.playersMu.Lock()
 	defer s.playersMu.Unlock()
-	return s.towns[townID]
+	return copyTownState(s.towns[townID])
 }
 
 // GMReadout is the observational readout the harness takes each cycle:
@@ -129,28 +131,52 @@ func (s *Server) Observe() GMReadout {
 func (s *Server) Terrain() TerrainCard {
 	w := s.state
 	card := TerrainCard{Cap: settleCap}
+	if w == nil {
+		return card
+	}
 	Pcx, Pcy := chunkOf(w.spawnX, w.spawnY)
 	if p, ok := s.playerFrontier(); ok {
 		Pcx, Pcy = chunkOf(p.X, p.Y)
 	}
 	card.Chunk = [2]int{Pcx, Pcy}
-	for k, n := range w.settled {
-		if n >= settleCap {
-			card.Settled++
-		} else if frontierNeighbor(w, k) {
-			card.Frontier++
+	if w.ww <= 0 || w.wh <= 0 {
+		return card
+	}
+	// Count every unique chunk overlapping the served rect, not just
+	// keys already present in w.settled: an unexplored neighbor chunk
+	// touching settled country is a frontier chunk even before its key
+	// is materialized (the old map-only walk undercounted it).
+	cx0, cy0 := chunkOf(w.wx0, w.wy0)
+	cx1, cy1 := chunkOf(w.wx0+w.ww-1, w.wy0+w.wh-1)
+	for cy := cy0; cy <= cy1; cy++ {
+		for cx := cx0; cx <= cx1; cx++ {
+			k := chunkKey{cx, cy}
+			if n := w.settled[k]; n >= settleCap {
+				card.Settled++
+			} else if frontierNeighbor(w, k) {
+				card.Frontier++
+			}
 		}
 	}
 	return card
 }
 
-// playerFrontier reads the first live player's tile for the terrain
-// card (the frontier is read around the player; fine while solo).
+// playerFrontier selects a deterministic live overworld player for the
+// terrain card: the lexicographically smallest fingerprint among live,
+// non-town-nested (overworld-coordinate) players. Empty/town-only
+// worlds report false so callers fall back to the spawn chunk.
 func (s *Server) playerFrontier() (*Player, bool) {
-	for _, p := range s.players {
-		return p, true
+	var best *Player
+	bestFP := ""
+	for fp, p := range s.players {
+		if p == nil || p.townRef != nil {
+			continue
+		}
+		if best == nil || fp < bestFP {
+			best, bestFP = p, fp
+		}
 	}
-	return nil, false
+	return best, best != nil
 }
 
 // GMAnnounce: the one verb the harness slice 1 contract carries. The
@@ -176,8 +202,11 @@ func (s *Server) AnnounceLocation(what string, x, y int) {
 }
 
 // GMSpawnEnemies: the frontier spawn verb — the GM says WHAT and HOW
-// tough; the rails pick WHERE (a walkable tile on the settled border —
-// the model never does coordinates) and cap the size.
+// tough; the rails pick WHERE (a walkable, unoccupied tile on the
+// settled border — the model never does coordinates) and cap the size.
+// When a frontier chunk reaches settleCap the rail defers to the next
+// frontier chunk (growing east if needed); if no legal tile exists the
+// error explains why.
 func (s *Server) GMSpawnEnemies(count, level int) error {
 	if count < 1 {
 		count = 1
@@ -191,21 +220,90 @@ func (s *Server) GMSpawnEnemies(count, level int) error {
 	if level > 3 {
 		level = 3
 	}
-	x, y, ok := s.GMFrontierSpot()
-	if !ok {
-		return fmt.Errorf("no frontier country to settle")
+	var lastErr error
+	for attempt := 0; attempt <= settleCap; attempt++ {
+		x, y, ok := s.GMFrontierSpot()
+		if !ok {
+			if lastErr != nil {
+				return fmt.Errorf("no frontier country to settle: %w", lastErr)
+			}
+			return fmt.Errorf("no frontier country to settle (nearby chunks at cap %d or every frontier tile is blocked)", settleCap)
+		}
+		name := pickNameSeed(gmBandNamePool(), s.gmSelector())
+		_, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{
+			Name: name, Count: count, Level: level, X: &x, Y: &y,
+		})
+		if err == nil {
+			s.AnnounceLocation(fmt.Sprintf("a band of %s stirs (enemies ahead)", name), x, y)
+			slog.Info("gm spawned", "name", name, "count", count, "level", level,
+				"at", fmt.Sprintf("%d,%d", x, y))
+			return nil
+		}
+		lastErr = err
+		// Only retry transient frontier/occupancy/cap refusals produced
+		// by a concurrent actor taking the chosen tile; validation
+		// errors surface immediately.
+		msg := err.Error()
+		if !strings.Contains(msg, "occupied") &&
+			!strings.Contains(msg, "population cap") &&
+			!strings.Contains(msg, "no free") &&
+			!strings.Contains(msg, "not walkable") {
+			return fmt.Errorf("spawn refused: %w", err)
+		}
 	}
-	name := pickName(gmBandNames)
-	_, err := s.SpawnEnemyGroup(SpawnEnemyGroupSpec{
-		Name: name, Count: count, Level: level, X: &x, Y: &y,
-	})
-	if err != nil {
-		return fmt.Errorf("spawn refused: %w", err)
+	return fmt.Errorf("spawn refused after %d frontier attempts: %w", settleCap+1, lastErr)
+}
+
+// uniqueVillageName resolves a case-insensitive collision against the
+// current town list by appending a roman/numeric suffix, re-checking
+// after each suffix (so an existing "X II" cannot be collided with
+// either), and keeping the base truncated so the final name stays
+// inside displayNameMaxRunes.
+func uniqueVillageName(name string, existing []TownCard) (string, error) {
+	taken := func(candidate string) bool {
+		for _, t := range existing {
+			if strings.EqualFold(t.Name, candidate) {
+				return true
+			}
+		}
+		return false
 	}
-	s.AnnounceLocation(fmt.Sprintf("a band of %s stirs (enemies ahead)", name), x, y)
-	slog.Info("gm spawned", "name", name, "count", count, "level", level,
-		"at", fmt.Sprintf("%d,%d", x, y))
-	return nil
+	if !taken(name) {
+		return name, nil
+	}
+	roman := []string{" II", " III", " IV", " V", " VI", " VII", " VIII", " IX", " X"}
+	trySuffix := func(suffix string) (string, bool) {
+		maxBase := displayNameMaxRunes - utf8.RuneCountInString(suffix)
+		if maxBase < 1 {
+			return "", false
+		}
+		base := strings.TrimSpace(TruncateRunes(name, maxBase))
+		if base == "" {
+			return "", false
+		}
+		candidate := base + suffix
+		if utf8.RuneCountInString(candidate) > displayNameMaxRunes {
+			return "", false
+		}
+		if _, err := sanitizeDisplayName(candidate, displayNameMaxRunes); err != nil {
+			return "", false
+		}
+		if taken(candidate) {
+			return "", false
+		}
+		return candidate, true
+	}
+	for _, suffix := range roman {
+		if candidate, ok := trySuffix(suffix); ok {
+			return candidate, nil
+		}
+	}
+	for n := 11; n < 1000; n++ {
+		if candidate, ok := trySuffix(fmt.Sprintf(" %d", n)); ok {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("no free village name for %q", name)
 }
 
 // GMRaiseVillage: the GM names a settlement; the rails land it on the
@@ -222,19 +320,28 @@ func (s *Server) GMRaiseVillage(name string) error {
 		return fmt.Errorf("village name refused: %w", err)
 	}
 	name = clean
-	// name collisions: suffix with folk-count flavor and keep going,
-	// keeping the suffixed name inside the display-name rune cap
-	for _, t := range s.Towns() {
-		if strings.EqualFold(t.Name, name) {
-			base := strings.TrimSpace(TruncateRunes(name, displayNameMaxRunes-len(" II")))
-			name = base + " II"
-		}
+	// name collisions: suffix repeatedly until unique, staying inside
+	// the display-name rune cap (WP-04 cap preserved).
+	name, err = uniqueVillageName(name, s.Towns())
+	if err != nil {
+		return err
 	}
 	x, y, ok := s.GMFrontierSpot()
 	if !ok {
-		return fmt.Errorf("no frontier country to raise a town on")
+		return fmt.Errorf("no frontier country to raise a town on (nearby chunks at cap %d or every frontier tile is blocked)", settleCap)
 	}
-	payload := defaultVillagePayload()
+	// Never land a village on an occupied tile or a town gate/door even
+	// if another actor moved between frontier selection and placement.
+	s.playersMu.Lock()
+	blocked := s.tileOccupiedForSpawnLocked(s.state, x, y)
+	s.playersMu.Unlock()
+	if blocked {
+		return fmt.Errorf("no free frontier tile to raise a town on at %d,%d", x, y)
+	}
+	payload, err := buildDefaultVillagePayload(s.gmSelector())
+	if err != nil {
+		return fmt.Errorf("the village roster could not be built: %w", err)
+	}
 	obj, err := s.PlaceObject(ObjectSpec{
 		Kind: storage.ObjectVillage, Name: name, Radius: 4,
 		X: &x, Y: &y, Data: payload,
@@ -245,7 +352,9 @@ func (s *Server) GMRaiseVillage(name string) error {
 	s.AnnounceLocation(fmt.Sprintf(
 		"the gates of %s rise at the frontier — a gate, an inn, a store",
 		name), x, y)
+	// Read the door glyph through the locking accessor (PlaceObject has
+	// released playersMu by the time we log).
 	slog.Info("gm raised a village", "name", name, "id", obj.ID,
-		"at", fmt.Sprintf("%d,%d", x, y), "door_tile", s.state.tileAt(x, y))
+		"at", fmt.Sprintf("%d,%d", x, y), "door_tile", s.TileAt(x, y))
 	return nil
 }
