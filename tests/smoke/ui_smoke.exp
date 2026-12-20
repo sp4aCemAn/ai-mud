@@ -1,137 +1,201 @@
 #!/usr/bin/expect -f
+# Local-only smoke: StrictHostKeyChecking is disabled ONLY for these
+# ephemeral 127.0.0.1 connections; never reuse those SSH options against
+# a remote host.
 set timeout 25
 log_user 0   ;# echoing spawn output live stalls expect's read loop and
              ;# eats keystrokes — puts assertions below are unaffected
 set stty_init "rows 30 columns 100"
 
-# ---------- PATH A: Join World -> auth template -> GAME ----------
-spawn ssh -tt -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2525 walker@127.0.0.1
-expect {
-    "press enter to continue" { sleep 0.4; send "\r" }
-    timeout { puts "\nFAIL: guest gate"; exit 1 }
+proc fail {msg} {
+    puts "\nFAIL: $msg"
+    exit 1
 }
-expect {
-    "user name" { sleep 0.3; send "\r" }
-    timeout { puts "\nFAIL: guest gate"; exit 1 }
-}
-sleep 0.5
 
-expect {
-    -re "Join World" { puts "\nSTEP_OK: landing rendered" }
-    timeout { puts "\nFAIL: landing"; exit 1 }
-}
-send "1"
-sleep 0.5
-expect {
-    -re "authenticating" { puts "\nSTEP_OK: auth screen" }
-    timeout { puts "\nFAIL: auth screen"; exit 1 }
-}
-expect {
-    -re "hp" { puts "\nSTEP_OK: auth -> game screen" }
-    timeout { puts "\nFAIL: auth -> game"; exit 1 }
-}
-expect {
-    -re "mp" { puts "\nSTEP_OK: stats panel visible" }
-    timeout { puts "\nFAIL: stats panel"; exit 1 }
-}
-# wait out the size-regen burst (which re-spawns everyone) then read
-# the LAST rendered coords: read once, drain new frames for another
-# state tick, and keep whatever the stream last carried.
-sleep 3
-set nx ""
-set ny ""
-set tries 0
-while {$tries < 8} {
+# Require the ssh client's normal-exit marker and a clean exit status
+# before declaring a path done. A hung session must never false-pass on
+# timeout or a bare eof.
+proc expect_clean_close {label} {
     expect {
-        -re "❦10   (\[0-9\]+),(\[0-9\]+)" {
-            set nx $expect_out(1,string)
-            set ny $expect_out(2,string)
-        }
-        timeout { break }
+        -re {Connection to [^\r\n]+ closed\.} { }
+        timeout { fail "$label: timed out waiting for ssh close marker" }
+        eof { fail "$label: eof before ssh close marker" }
     }
-    incr tries
-    sleep 0.6
+    expect {
+        eof { }
+        timeout { fail "$label: timed out waiting for eof" }
+    }
+    set w [wait]
+    set osErr [lindex $w 2]
+    set status [lindex $w 3]
+    if {$osErr != 0 || $status != 0} {
+        fail "$label: ssh exited with os_err=$osErr status=$status"
+    }
 }
-if {$nx eq ""} { puts "\nFAIL: spawn coords"; exit 1 }
-set pos "$nx,$ny"
-set below [expr {$ny + 1}]
 
-# move down one step; the re-render with the new pos is fresh output
+proc unique_suffix {} {
+    set t [clock milliseconds]
+    set p [pid]
+    set raw [format %x [expr {($t << 7) ^ $p}]]
+    if {[string length $raw] < 8} {
+        set raw [string repeat 0 [expr {8 - [string length $raw]}]]$raw
+    }
+    return [string range $raw end-7 end]
+}
+
+# Keyless guest connect: answer the two keyboard-interactive prompts and
+# wait for the guest landing menu. Prompt anchors only — no sleeps.
+proc guest_connect {label} {
+    spawn ssh -tt -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2525 walker@127.0.0.1
+    expect {
+        "press enter to continue" { send "\r" }
+        timeout { fail "$label: guest gate timeout" }
+        eof { fail "$label: ssh exited before guest gate" }
+    }
+    expect {
+        "user name" { send "\r" }
+        timeout { fail "$label: guest gate user-name timeout" }
+        eof { fail "$label: ssh exited before guest prompt" }
+    }
+    expect {
+        "Join World" { puts "\nSTEP_OK: $label landing rendered" }
+        timeout { fail "$label: landing timeout" }
+        eof { fail "$label: ssh exited before landing" }
+    }
+}
+
+# ---------- PATH A: Join World -> auth template -> GAME ----------
+guest_connect "path A"
+send "1"
+expect {
+    -re {authenticating} { puts "\nSTEP_OK: auth screen" }
+    timeout { fail "auth screen timeout" }
+    eof { fail "ssh exited before auth screen" }
+}
+expect {
+    -re {hp \[} { puts "\nSTEP_OK: stats panel visible (hp)" }
+    timeout { fail "game screen hp timeout" }
+    eof { fail "ssh exited before game hp panel" }
+}
+expect {
+    -re {mp \[} { puts "\nSTEP_OK: stats panel visible (mp)" }
+    timeout { fail "game screen mp timeout" }
+    eof { fail "ssh exited before game mp panel" }
+}
+expect {
+    -re {❦[0-9]+[ ]+([0-9]+),([0-9]+)} {
+        set nx $expect_out(1,string)
+        set ny $expect_out(2,string)
+        puts "\nSTEP_OK: in game at $nx,$ny"
+    }
+    timeout { fail "game screen coords timeout" }
+    eof { fail "ssh exited before game coords" }
+}
+
+# Move down one step and read the ACTUAL resulting HUD coordinates (never
+# assume a hardcoded y). Ignore any re-render of the old coordinates so an
+# asynchronous frame cannot false-fail the movement assertion.
 send "j"
 expect {
-    -re "❦10   $nx,$below" { puts "\nSTEP_OK: player moved down from $pos" }
-    timeout { puts "\nFAIL: movement (tried $nx,$ny -> $nx,$below)"; exit 1 }
+    -re {❦[0-9]+[ ]+([0-9]+),([0-9]+)} {
+        set nx2 $expect_out(1,string)
+        set ny2 $expect_out(2,string)
+        if {$nx2 == $nx && $ny2 == $ny} {
+            exp_continue
+        }
+        set dx [expr {abs($nx2 - $nx)}]
+        set dy [expr {abs($ny2 - $ny)}]
+        if {$dx + $dy != 1} {
+            fail "movement: expected one adjacent step from $nx,$ny, got $nx2,$ny2"
+        }
+        puts "\nSTEP_OK: player moved $nx,$ny -> $nx2,$ny2"
+    }
+    timeout { fail "movement timeout from $nx,$ny" }
+    eof { fail "ssh exited during movement" }
 }
-sleep 2    ;# let the frame finish + renderer settle before the next key
+
 send "i"
 expect {
-    -re "Pack" { puts "\nSTEP_OK: inventory window opened" }
-    timeout { puts "\nFAIL: inventory"; exit 1 }
+    -re {Pack} { puts "\nSTEP_OK: inventory window opened" }
+    timeout { fail "inventory window timeout" }
+    eof { fail "ssh exited before inventory window" }
 }
 expect {
-    -re "nothing yet" { puts "\nSTEP_OK: inventory placeholder content" }
-    timeout { puts "\nFAIL: inventory content"; exit 1 }
+    -re {nothing yet} { puts "\nSTEP_OK: inventory placeholder content" }
+    timeout { fail "inventory content timeout" }
+    eof { fail "ssh exited before inventory content" }
 }
 send "\033"
-sleep 0.5
-send "\003"   ;# ctrl+c quits
-expect eof
+expect {
+    -re {i pack} { puts "\nSTEP_OK: inventory closed" }
+    timeout { fail "inventory close timeout" }
+    eof { fail "ssh exited before inventory closed" }
+}
+send "\003"   ;# ctrl+c quits (guest is verified-by-handshake/no guard)
+expect_clean_close "path A"
 puts "PATH_A_DONE"
 
 # ---------- PATH B: New Character wizard ----------
-spawn ssh -tt -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2525 walker@127.0.0.1
-expect {
-    "press enter to continue" { sleep 0.4; send "\r" }
-    timeout { puts "\nFAIL: guest gate"; exit 1 }
-}
-expect {
-    "user name" { sleep 0.3; send "\r" }
-    timeout { puts "\nFAIL: guest gate"; exit 1 }
-}
-sleep 0.5
-
-expect {
-    -re "Join World" { puts "\nSTEP_OK: landing 2" }
-    timeout { puts "\nFAIL: landing 2"; exit 1 }
-}
+guest_connect "path B"
 send "2"
-sleep 0.5
 expect {
-    -re "what shall we call you" { puts "\nSTEP_OK: name step" }
-    timeout { puts "\nFAIL: name step"; exit 1 }
+    "what shall we call you" { puts "\nSTEP_OK: name step" }
+    timeout { fail "name step timeout" }
+    eof { fail "ssh exited before name step" }
 }
 # invalid name -> expect rejection
 send "ab\r"
 expect {
-    -re "names are" { puts "\nSTEP_OK: invalid name rejected" }
-    timeout { puts "\nFAIL: invalid name"; exit 1 }
+    -re {names are} { puts "\nSTEP_OK: invalid name rejected" }
+    timeout { fail "invalid name timeout" }
+    eof { fail "ssh exited before invalid-name error" }
 }
-# clear field (backspace x2), type valid name, submit
+# clear field (backspace x2), type valid unique name, submit
 send "\177\177"
-send "Kit[clock seconds]\r"
+send "Kit[unique_suffix]\r"
 expect {
-    -re "choose a class" { puts "\nSTEP_OK: class step" }
-    timeout { puts "\nFAIL: class step"; exit 1 }
+    "choose a class" { puts "\nSTEP_OK: class step" }
+    timeout { fail "class step timeout" }
+    eof { fail "ssh exited before class step" }
+}
+expect {
+    "▸ Warrior" { puts "\nSTEP_OK: default Warrior highlighted" }
+    timeout { fail "default class highlight timeout" }
+    eof { fail "ssh exited before class list" }
 }
 send "j"     ;# cursor down to Rogue
 expect {
-    -re "Rogue" { puts "\nSTEP_OK: rogue highlighted" }
-    timeout { puts "\nFAIL: rogue highlight"; exit 1 }
+    "▸ Rogue" { puts "\nSTEP_OK: Rogue highlighted after j" }
+    timeout { fail "rogue highlight timeout" }
+    eof { fail "ssh exited during class selection" }
 }
-sleep 0.5
 send "\r"
 expect {
-    -re "create this character" { puts "\nSTEP_OK: confirm step" }
-    timeout { puts "\nFAIL: confirm step"; exit 1 }
+    -re {class: Rogue} { puts "\nSTEP_OK: confirm shows Rogue" }
+    timeout { fail "confirm class timeout" }
+    eof { fail "ssh exited before confirm class" }
 }
-# NOTE: the summary's "class: Rogue" precedes "create this character" in
-# the render stream, so it's already consumed from expect's buffer here.
-# The highlight check above + unit tests cover selection correctness.
+expect {
+    "create this character" { puts "\nSTEP_OK: confirm step" }
+    timeout { fail "confirm step timeout" }
+    eof { fail "ssh exited before confirm step" }
+}
 send "y"
 expect {
-    -re "one-time password" { puts "\nSTEP_OK: wizard -> reveal" }
-    timeout { puts "\nFAIL: wizard -> reveal"; exit 1 }
+    -re {one-time password} { puts "\nSTEP_OK: wizard -> reveal" }
+    timeout { fail "wizard reveal timeout" }
+    eof { fail "ssh exited before reveal" }
 }
-send "q"
-expect eof
+# enter acks/copies the kept password and lands in the world (q is not
+# bound on the reveal step — that was the old false-pass).
+send "\r"
+expect {
+    -re {❦[0-9]+[ ]+([0-9]+),([0-9]+)} {
+        puts "\nSTEP_OK: wizard -> world at $expect_out(1,string),$expect_out(2,string)"
+    }
+    timeout { fail "wizard -> world timeout" }
+    eof { fail "ssh exited before wizard world entry" }
+}
+send "\003"
+expect_clean_close "path B"
 puts "PATH_B_DONE"
